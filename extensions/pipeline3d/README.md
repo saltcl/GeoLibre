@@ -17,7 +17,7 @@ npm run dev
 
 ## 输入与保存
 
-- 导入 WGS84 经纬度 GeoJSON，支持 `FeatureCollection` 下的 `LineString` 和 `MultiLineString`。二维展示管线的平面位置，类型颜色读取 `properties.type`。单击管线可查看源属性。
-- 已确认第三坐标为 WGS84 椭球高（米）且 `properties.diameter` 为外径（毫米）时，可在导入前勾选相应声明。缺少有效 Z 或外径的管线显示为线要素。埋深和其他高程基准需要预先转换。地表以下的管体仍受地形遮挡。
+- 导入 WGS84 经纬度 GeoJSON，支持 `FeatureCollection` 下的 `LineString`、`MultiLineString` 和 `Point`，兼容顶层旧式 `crs` 中的 `EPSG:4326` 或 `CRS84` 声明。颜色优先读取 `properties.pipe_type`，兼容 `properties.type`。单击管线或管点可查看源属性。
+- 已确认管线第三坐标为 WGS84 椭球高（米），且 `properties.diameter_mm` 或 `properties.diameter` 为外径（毫米）时，可在导入前勾选相应声明。缺少有效 Z 或外径的管线显示为线要素，管点始终按平面位置贴地显示。带埋深的数据请保持默认，原始 Z 仍会随项目保存。地表以下的管体仍受地形遮挡。
 - 管线进入左侧图层面板。保存并重开工程文件时，工程内嵌的坐标、属性和高程声明可供插件重建图形。重开后可手动展开插件面板。
-- 当前版本用于验证外部插件和工程保存链路。字段映射、管点、属性筛选、统计和工程分析属于后续阶段。
+- 通用字段映射、属性筛选、统计和工程分析属于后续阶段。

@@ -1,6 +1,6 @@
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import manifest from "./plugin.json";
-import { isPipe, parsePipes, paths, type Pipe } from "./data";
+import { isNetworkFeature, parseNetwork, positions } from "./data";
 import { mountPipes } from "./cesium";
 
 const { id, name, version } = manifest;
@@ -19,8 +19,8 @@ const plugin: GeoLibrePlugin = {
     const registerLayer = app.registerExternalNativeLayer;
     const panel = document.createElement("div");
     panel.style.cssText = "padding: 12px; display: grid; gap: 10px; align-content: start;";
-    panel.innerHTML = '<label>导入管线 GeoJSON <input type="file" accept=".geojson,.json"></label>' +
-      '<label><input type="checkbox"> Z 为 WGS84 椭球高（米），diameter 为外径（毫米）</label>' +
+    panel.innerHTML = '<label>导入管线或管点 GeoJSON <input type="file" accept=".geojson,.json"></label>' +
+      '<label><input type="checkbox"> 管线 Z 为 WGS84 椭球高（米），且管径字段为外径（毫米）</label>' +
       '<div><button type="button">二维</button> <button type="button">三维</button></div>' +
       '<p role="status"></p><pre style="white-space: pre-wrap; overflow-wrap: anywhere;"></pre>';
     const fileInput = panel.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -48,8 +48,8 @@ const plugin: GeoLibrePlugin = {
       }
       for (const layer of snapshot().layers) {
         if (layer.metadata.sourceKind !== id || mounted.has(layer.id)) continue;
-        const pipes = (layer.geojson?.features ?? []).filter(isPipe);
-        renderer.add(layer.id, pipes, layer.metadata.pipelineEllipsoidHeights === true);
+        const features = (layer.geojson?.features ?? []).filter(isNetworkFeature);
+        renderer.add(layer.id, features, layer.metadata.pipelineEllipsoidHeights === true);
         mounted.add(layer.id);
       }
       renderer.sync(summaries);
@@ -62,18 +62,18 @@ const plugin: GeoLibrePlugin = {
       const useHeights = heights.checked;
       fileInput.disabled = true;
       try {
-        const data = parsePipes(await file.text());
+        const data = parseNetwork(await file.text());
         if (!live) return;
         registerLayer({
           id: crypto.randomUUID(),
           name: file.name.replace(/\.(geojson|json)$/i, ""),
           geojson: data,
           nativeLayerIds: [],
-          style: { strokeOpacity: 0, simpleStyleEnabled: false },
+          style: { strokeOpacity: 0, fillOpacity: 0, simpleStyleEnabled: false },
           metadata: { sourceKind: id, pipelineEllipsoidHeights: useHeights },
         });
         restore();
-        const coords = data.features.flatMap((pipe: Pipe) => paths(pipe).flat());
+        const coords = data.features.flatMap(positions);
         const extent = Cesium.Rectangle.fromCartesianArray(coords.map(([lon, lat]) =>
           Cesium.Cartesian3.fromDegrees(lon, lat),
         ));

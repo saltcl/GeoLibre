@@ -1,17 +1,19 @@
 import type { Entity } from "@cesium/engine";
 import type { GeoLibreAppAPI, GeoLibreLayerSummary } from "@geolibre/plugins";
-import { isRecord, paths, type Pipe } from "./data";
+import { diameterMm, isRecord, paths, type NetworkFeature } from "./data";
 
 type SceneHandle = NonNullable<ReturnType<NonNullable<GeoLibreAppAPI["getCesiumScene"]>>>;
 
 const TYPE_COLORS = new Map([
   ["water", "#0078ff"], ["sewer", "#996747"], ["gas", "#ffa500"],
-  ["electric", "#ffd700"], ["telecom", "#9858df"], ["heat", "#f44336"],
+  ["electric", "#a855f7"], ["telecom", "#9858df"], ["heat", "#f97316"],
+  ["给水", "#0078ff"], ["排水", "#996747"], ["燃气", "#f44336"],
+  ["电力", "#a855f7"], ["通信", "#9ca3af"], ["热力", "#f97316"],
 ]);
 
 export function mountPipes(
   handle: SceneHandle,
-  onPick: (pipe: Pipe | undefined) => void,
+  onPick: (feature: NetworkFeature | undefined) => void,
   canPick: () => boolean,
 ) {
   const { Cesium, scene, viewer } = handle;
@@ -25,20 +27,21 @@ export function mountPipes(
     else handle.requestRender();
   });
 
-  type Drawing = { pipe: Pipe; line: Entity; volume: Entity | undefined; color: string };
+  type Drawing = { feature: NetworkFeature; flat: Entity; volume?: Entity; color: string };
   type LayerDrawing = { drawings: Drawing[]; visible?: boolean; opacity?: number };
   const layers = new Map<string, LayerDrawing>();
-  const pickTargets = new Map<Entity, Pipe>();
-  let selected: Pipe | undefined;
+  const pickTargets = new Map<Entity, NetworkFeature>();
+  let selected: NetworkFeature | undefined;
 
   function refresh(layer: LayerDrawing) {
     const is3D = scene.mode === Cesium.SceneMode.SCENE3D;
-    for (const { pipe, line, volume, color } of layer.drawings) {
+    for (const { feature, flat, volume, color } of layer.drawings) {
       const shown = layer.visible === true && (layer.opacity ?? 0) > 0;
-      const fill = Cesium.Color.fromCssColorString(pipe === selected ? "#ffff00" : color)
+      const fill = Cesium.Color.fromCssColorString(feature === selected ? "#ffff00" : color)
         .withAlpha(layer.opacity ?? 1);
-      line.show = shown && !(is3D && volume);
-      line.polyline!.material = new Cesium.ColorMaterialProperty(fill);
+      flat.show = shown && !(is3D && volume);
+      if (flat.point) flat.point.color = new Cesium.ConstantProperty(fill);
+      if (flat.polyline) flat.polyline.material = new Cesium.ColorMaterialProperty(fill);
       if (volume) {
         volume.show = shown && is3D;
         volume.polylineVolume!.material = new Cesium.ColorMaterialProperty(fill);
@@ -65,13 +68,13 @@ export function mountPipes(
   function remove(id: string) {
     const layer = layers.get(id);
     if (!layer) return;
-    for (const { pipe, line, volume } of layer.drawings) {
-      if (pipe === selected) {
+    for (const { feature, flat, volume } of layer.drawings) {
+      if (feature === selected) {
         selected = undefined;
         onPick(undefined);
       }
-      pickTargets.delete(line);
-      source.entities.remove(line);
+      pickTargets.delete(flat);
+      source.entities.remove(flat);
       if (volume) {
         pickTargets.delete(volume);
         source.entities.remove(volume);
@@ -82,17 +85,27 @@ export function mountPipes(
   }
 
   return {
-    add(id: string, pipes: Pipe[], useHeights: boolean) {
+    add(id: string, features: NetworkFeature[], useHeights: boolean) {
       const drawings: Drawing[] = [];
       source.entities.suspendEvents();
       try {
-        for (const pipe of pipes) {
-          const rawDiameter = pipe.properties?.diameter;
-          const diameter = typeof rawDiameter === "number" || typeof rawDiameter === "string"
-            ? Number(rawDiameter) : 0;
-          const color = TYPE_COLORS.get(String(pipe.properties?.type)) ?? "#38bdf8";
-          for (const path of paths(pipe)) {
-            const line = source.entities.add({
+        for (const feature of features) {
+          const { geometry, properties } = feature;
+          const color = TYPE_COLORS.get(String(properties?.pipe_type ?? properties?.type)) ?? "#38bdf8";
+          if (geometry.type === "Point") {
+            const [lon, lat] = geometry.coordinates;
+            const flat = source.entities.add({
+              show: false,
+              position: Cesium.Cartesian3.fromDegrees(lon, lat),
+              point: { pixelSize: 7, heightReference: Cesium.HeightReference.CLAMP_TO_GROUND },
+            });
+            pickTargets.set(flat, feature);
+            drawings.push({ feature, flat, color });
+            continue;
+          }
+          const diameter = diameterMm(feature);
+          for (const path of paths({ ...feature, geometry })) {
+            const flat = source.entities.add({
               show: false,
               polyline: {
                 positions: path.map(([lon, lat]) => Cesium.Cartesian3.fromDegrees(lon, lat)),
@@ -101,7 +114,7 @@ export function mountPipes(
               },
             });
             let volume: Entity | undefined;
-            if (useHeights && Number.isFinite(diameter) && diameter > 0 && path.every((point) => point.length === 3)) {
+            if (useHeights && diameter !== undefined && path.every((point) => point.length === 3)) {
               const radius = diameter / 2000;
               const shape = Array.from({ length: 16 }, (_, i) => {
                 const angle = i * Math.PI / 8;
@@ -114,10 +127,10 @@ export function mountPipes(
                   shape,
                 },
               });
-              pickTargets.set(volume, pipe);
+              pickTargets.set(volume, feature);
             }
-            pickTargets.set(line, pipe);
-            drawings.push({ pipe, line, volume, color });
+            pickTargets.set(flat, feature);
+            drawings.push({ feature, flat, volume, color });
           }
         }
         layers.set(id, { drawings });
