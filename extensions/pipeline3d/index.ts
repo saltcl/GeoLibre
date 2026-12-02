@@ -35,6 +35,7 @@ const plugin: GeoLibrePlugin = {
     panel.innerHTML = '<label>选择管线或管点 GeoJSON <input type="file" accept=".geojson,.json"></label>' +
       '<label>已导入管线图层 <select data-layer></select></label>' +
       '<p data-edit hidden></p><div data-display></div>' +
+      '<button type="button" data-focus hidden>近看管体</button>' +
       '<fieldset><legend>地面与地下视角</legend>' +
       '<label><input type="checkbox" data-underground> 开启地下视角</label><br>' +
       '<label>地面透明度 <input type="range" min="0" max="100" value="0" data-transparency> <output>0%</output></label>' +
@@ -47,6 +48,7 @@ const plugin: GeoLibrePlugin = {
     const attributes = panel.querySelector("pre")!;
     const display = createDisplayForm();
     panel.querySelector("[data-display]")!.append(display.form);
+    const focus = panel.querySelector<HTMLButtonElement>("[data-focus]")!;
 
     const ground = groundControls(handle);
     const underground = panel.querySelector<HTMLInputElement>("[data-underground]")!;
@@ -83,9 +85,20 @@ const plugin: GeoLibrePlugin = {
     let draft: { name: string; data: ReturnType<typeof parseNetwork>; fields: Set<string>; lines: boolean } | undefined;
     let live = true;
 
+    focus.onclick = () => {
+      if (!renderer.focus(layerSelect.value)) {
+        status.textContent = "请在 Cesium 三维场景中打开该图层，再近看管体。";
+        return;
+      }
+      underground.checked = true;
+      transparency.value = String(Math.max(85, transparency.valueAsNumber));
+      updateGround();
+    };
+
     function showEditor() {
       const current = mounted.get(layerSelect.value);
       const fields = draft?.fields ?? current?.fields;
+      focus.hidden = !!draft || !current?.counts.volumes;
       display.form.hidden = !fields;
       display.form.style.display = fields ? "grid" : "none";
       editLabel.hidden = !draft;

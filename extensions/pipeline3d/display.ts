@@ -11,6 +11,7 @@ export type LayerDisplay = {
   diameterUnit: "mm" | "cm" | "m";
   diameterKind: "unknown" | "outside" | "inside" | "display";
   wallMm: number | null;
+  displayScale: number;
 };
 
 export function readNumber(value: unknown): number | null {
@@ -25,6 +26,7 @@ export function readDisplay(value: unknown, fields: Set<string>, legacy = false)
   const z = options.zMode;
   const kind = options.diameterKind;
   const unit = options.diameterUnit;
+  const scale = readNumber(options.displayScale);
   return {
     mode: options.mode === "volume" || (options.mode === undefined && legacy) ? "volume" : "flat",
     zMode: z === "ellipsoid" || z === "depth-positive" || z === "depth-negative" ? z : legacy ? "ellipsoid" : "unknown",
@@ -38,6 +40,7 @@ export function readDisplay(value: unknown, fields: Set<string>, legacy = false)
       : !fields.has("diameter_mm") && !fields.has("diameter") && fields.has("diameter_m") ? "m" : "mm",
     diameterKind: kind === "outside" || kind === "inside" || kind === "display" ? kind : legacy ? "outside" : "unknown",
     wallMm: readNumber(options.wallMm),
+    displayScale: scale === 5 || scale === 20 || scale === 50 ? scale : 1,
   };
 }
 

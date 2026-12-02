@@ -17,7 +17,7 @@ export function mountPipes(
   onPick: (feature: NetworkFeature | undefined) => void,
   canPick: () => boolean,
 ) {
-  const { Cesium, scene, viewer } = handle;
+  const { Cesium, scene, viewer, camera } = handle;
   // CesiumWidget has no Viewer.entities; the widget renders its data sources.
   const source = new Cesium.CustomDataSource("Pipeline 3D");
   const sources = viewer.dataSources;
@@ -28,7 +28,12 @@ export function mountPipes(
     else handle.requestRender();
   });
 
-  type Drawing = { feature: NetworkFeature; flat: Entity; volume?: Entity; color: string };
+  type Tube = {
+    entity: Entity;
+    centerline: [number, number, number][];
+    radius: number;
+  };
+  type Drawing = { feature: NetworkFeature; flat: Entity; tube?: Tube; color: string };
   type LayerDrawing = { drawings: Drawing[]; visible?: boolean; opacity?: number };
   const layers = new Map<string, LayerDrawing>();
   const pickTargets = new Map<Entity, NetworkFeature>();
@@ -36,16 +41,16 @@ export function mountPipes(
 
   function refresh(layer: LayerDrawing) {
     const is3D = scene.mode === Cesium.SceneMode.SCENE3D;
-    for (const { feature, flat, volume, color } of layer.drawings) {
+    for (const { feature, flat, tube, color } of layer.drawings) {
       const shown = layer.visible === true && (layer.opacity ?? 0) > 0;
       const fill = Cesium.Color.fromCssColorString(feature === selected ? "#ffff00" : color)
         .withAlpha(layer.opacity ?? 1);
-      flat.show = shown && !(is3D && volume);
+      flat.show = shown && !(is3D && tube);
       if (flat.point) flat.point.color = new Cesium.ConstantProperty(fill);
       if (flat.polyline) flat.polyline.material = new Cesium.ColorMaterialProperty(fill);
-      if (volume) {
-        volume.show = shown && is3D;
-        volume.polylineVolume!.material = new Cesium.ColorMaterialProperty(fill);
+      if (tube) {
+        tube.entity.show = shown && is3D;
+        tube.entity.polylineVolume!.material = new Cesium.ColorMaterialProperty(fill);
       }
     }
   }
@@ -69,16 +74,16 @@ export function mountPipes(
   function remove(id: string) {
     const layer = layers.get(id);
     if (!layer) return;
-    for (const { feature, flat, volume } of layer.drawings) {
+    for (const { feature, flat, tube } of layer.drawings) {
       if (feature === selected) {
         selected = undefined;
         onPick(undefined);
       }
       pickTargets.delete(flat);
       source.entities.remove(flat);
-      if (volume) {
-        pickTargets.delete(volume);
-        source.entities.remove(volume);
+      if (tube) {
+        pickTargets.delete(tube.entity);
+        source.entities.remove(tube.entity);
       }
     }
     layers.delete(id);
@@ -116,28 +121,34 @@ export function mountPipes(
                 clampToGround: true,
               },
             });
-            let volume: Entity | undefined;
+            let tube: Tube | undefined;
             const geometry = pipeVolume(feature, path, display);
             if (geometry) {
-              const { radius, positions } = geometry;
-              const shape = Array.from({ length: 16 }, (_, i) => {
-                const angle = i * Math.PI / 8;
+              const radius = geometry.radius * display.displayScale;
+              const positions = geometry.positions.map(([lon, lat, height]) =>
+                // Cesium places the bottom of the swept shape at the input height.
+                Cesium.Cartesian3.fromDegrees(lon, lat, height - radius),
+              );
+              const shape = Array.from({ length: 24 }, (_, i) => {
+                const angle = i * Math.PI / 12;
                 return new Cesium.Cartesian2(Math.cos(angle) * radius, Math.sin(angle) * radius);
               });
-              volume = source.entities.add({
+              const entity = source.entities.add({
                 show: false,
                 polylineVolume: {
-                  positions: positions.map(([lon, lat, height]) => Cesium.Cartesian3.fromDegrees(lon, lat, height)),
+                  positions,
                   shape,
+                  granularity: Cesium.Math.toRadians(0.005),
                 },
               });
-              pickTargets.set(volume, feature);
+              tube = { entity, centerline: geometry.positions, radius };
+              pickTargets.set(entity, feature);
               volumes += 1;
             } else {
               lines += 1;
             }
             pickTargets.set(flat, feature);
-            drawings.push({ feature, flat, volume, color });
+            drawings.push({ feature, flat, tube, color });
           }
         }
         layers.set(id, { drawings });
@@ -146,6 +157,33 @@ export function mountPipes(
       }
       handle.requestRender();
       return { volumes, lines };
+    },
+    focus(id: string) {
+      const layer = layers.get(id);
+      if (scene.mode !== Cesium.SceneMode.SCENE3D || !layer?.visible || !layer.opacity) return false;
+      const tube = layer.drawings.find((drawing) => drawing.feature === selected && drawing.tube)?.tube
+        ?? layer.drawings.find((drawing) => drawing.tube)?.tube;
+      if (!tube) return false;
+      const { centerline, radius } = tube;
+      const [lon, lat, height] = centerline[0];
+      const [endLon, endLat, endHeight] = centerline.find(([x, y]) => x !== lon || y !== lat)!;
+      const start = Cesium.Cartesian3.fromDegrees(lon, lat, height);
+      const end = Cesium.Cartesian3.fromDegrees(endLon, endLat, endHeight);
+      const middle = Cesium.Cartographic.fromCartesian(
+        Cesium.Cartesian3.midpoint(start, end, new Cesium.Cartesian3()),
+      );
+      if (!middle) return false;
+      middle.height = (height + endHeight) / 2;
+      const target = Cesium.Cartographic.toCartesian(middle);
+      const local = Cesium.Matrix4.inverseTransformation(
+        Cesium.Transforms.eastNorthUpToFixedFrame(target), new Cesium.Matrix4(),
+      );
+      const direction = Cesium.Matrix4.multiplyByPoint(local, end, new Cesium.Cartesian3());
+      const heading = Math.atan2(direction.x, direction.y) + Cesium.Math.PI_OVER_FOUR;
+      camera.lookAt(target, new Cesium.HeadingPitchRange(heading, -0.55, Math.max(3, radius * 65)));
+      camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+      handle.requestRender();
+      return true;
     },
     sync(summaries: GeoLibreLayerSummary[]) {
       const live = new Map(summaries.map((layer) => [layer.id, layer]));

@@ -13,7 +13,8 @@ export function createDisplayForm() {
     '<label>管径字段 <select name="diameterField"></select></label>' +
     '<label>管径单位 <select name="diameterUnit"><option value="mm">毫米</option><option value="cm">厘米</option><option value="m">米</option></select></label>' +
     '<label>管径含义 <select name="diameterKind"><option value="unknown">未确认</option><option value="outside">外径</option><option value="inside">内径</option><option value="display">仅作显示直径</option></select></label>' +
-    '<label>管壁厚度（毫米） <input name="wallMm" type="number" min="0" step="any"></label></div>' +
+    '<label>管壁厚度（毫米） <input name="wallMm" type="number" min="0" step="any"></label>' +
+    '<label>显示管径倍率 <select name="displayScale"><option value="1">1× 原比例</option><option value="5">5×</option><option value="20">20×</option><option value="50">50×</option></select></label></div>' +
     '<button type="submit">应用显示设置</button>';
 
   function control(name: keyof LayerDisplay) {
