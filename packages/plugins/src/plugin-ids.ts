@@ -140,5 +140,8 @@ export const DECK_VIZ_PLUGIN_ID = "maplibre-deckgl-viz";
 
 export const COMPONENTS_PLUGIN_ID = "maplibre-gl-components";
 
+/** Pipeline3D: 三维管网展示与分析插件 */
+export const PIPELINE3D_PLUGIN_ID = "geolibre-pipeline3d";
+
 /** Native graticule labels retained by map export cropping. */
 export const GRATICULE_LABEL_LAYER_ID = "geolibre-graticule-labels-layer";
