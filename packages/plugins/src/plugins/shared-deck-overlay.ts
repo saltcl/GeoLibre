@@ -39,7 +39,6 @@ const SOURCE_DRAW_ORDER = [
   "google-3d-tiles",
   "mapbox-3d-tiles",
   "deckviz",
-  "pipeline3d",
   "route-anim",
 ] as const;
 export type SharedDeckSource = (typeof SOURCE_DRAW_ORDER)[number];

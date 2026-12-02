@@ -79,7 +79,6 @@ const modules = createBuiltInPluginModules({
   "reverse-geocode": () => import("./plugins/maplibre-reverse-geocode"),
   "deckgl-viz": () => import("./plugins/maplibre-deckgl-viz"),
   components: () => import("./plugins/maplibre-components"),
-  "pipeline3d": () => import("./plugins/pipeline3d"),
 });
 
 export const loadBuiltInPluginModule = modules.loadModule;
@@ -209,7 +208,6 @@ const pluginLoaders = {
     (await modules.loadModule("deckgl-viz")).maplibreDeckGlVizPlugin,
   "maplibre-gl-components": async () =>
     (await modules.loadModule("components")).maplibreComponentsPlugin,
-  "geolibre-pipeline3d": async () => (await modules.loadModule("pipeline3d")).pipeline3dPlugin,
 } satisfies Record<BuiltInPluginId, () => Promise<GeoLibrePlugin>>;
 
 const pluginPeeks = {
@@ -300,7 +298,6 @@ const pluginPeeks = {
     modules.peekModule("reverse-geocode")?.maplibreReverseGeocodePlugin,
   "maplibre-deckgl-viz": () => modules.peekModule("deckgl-viz")?.maplibreDeckGlVizPlugin,
   "maplibre-gl-components": () => modules.peekModule("components")?.maplibreComponentsPlugin,
-  "geolibre-pipeline3d": () => modules.peekModule("pipeline3d")?.pipeline3dPlugin,
 } satisfies Record<BuiltInPluginId, () => GeoLibrePlugin | undefined>;
 
 /** Read an already configured implementation without starting an import. */

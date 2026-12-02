@@ -1,0 +1,9 @@
+{
+  "id": "geolibre-pipeline3d",
+  "name": "Pipeline 3D",
+  "version": "0.2.0",
+  "description": "Import local pipeline GeoJSON and inspect it in the Cesium map.",
+  "entry": "dist/index.js",
+  "engines": ["cesium"],
+  "activeByDefault": true
+}

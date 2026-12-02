@@ -63,7 +63,6 @@ import {
   REVERSE_GEOCODE_PLUGIN_ID,
   DECK_VIZ_PLUGIN_ID,
   COMPONENTS_PLUGIN_ID,
-  PIPELINE3D_PLUGIN_ID,
 } from "./plugin-ids";
 import type { MapRendererKind } from "@geolibre/core";
 import type {
@@ -759,15 +758,6 @@ export const BUILT_IN_PLUGIN_METADATA = [
     defaultMapControlPosition: "top-right",
     category: "map",
     categoryOrder: 10,
-  },
-  {
-    id: PIPELINE3D_PLUGIN_ID,
-    name: "Pipeline 3D",
-    version: "0.1.0",
-    engines: ["maplibre", "cesium"],
-    hooks: ["getProjectState", "applyProjectState"],
-    category: "tools",
-    categoryOrder: 100,
   },
 ] as const satisfies readonly BuiltInPluginMetadata[];
 
