@@ -1,6 +1,7 @@
 import type { Entity } from "@cesium/engine";
 import type { GeoLibreAppAPI, GeoLibreLayerSummary } from "@geolibre/plugins";
-import { diameterMm, isRecord, paths, type NetworkFeature } from "./data";
+import { isRecord, paths, type NetworkFeature } from "./data";
+import { pipeVolume, type LayerDisplay } from "./display";
 
 type SceneHandle = NonNullable<ReturnType<NonNullable<GeoLibreAppAPI["getCesiumScene"]>>>;
 
@@ -85,8 +86,11 @@ export function mountPipes(
   }
 
   return {
-    add(id: string, features: NetworkFeature[], useHeights: boolean) {
+    add(id: string, features: NetworkFeature[], display: LayerDisplay) {
+      remove(id);
       const drawings: Drawing[] = [];
+      let volumes = 0;
+      let lines = 0;
       source.entities.suspendEvents();
       try {
         for (const feature of features) {
@@ -103,7 +107,6 @@ export function mountPipes(
             drawings.push({ feature, flat, color });
             continue;
           }
-          const diameter = diameterMm(feature);
           for (const path of paths({ ...feature, geometry })) {
             const flat = source.entities.add({
               show: false,
@@ -114,8 +117,9 @@ export function mountPipes(
               },
             });
             let volume: Entity | undefined;
-            if (useHeights && diameter !== undefined && path.every((point) => point.length === 3)) {
-              const radius = diameter / 2000;
+            const geometry = pipeVolume(feature, path, display);
+            if (geometry) {
+              const { radius, positions } = geometry;
               const shape = Array.from({ length: 16 }, (_, i) => {
                 const angle = i * Math.PI / 8;
                 return new Cesium.Cartesian2(Math.cos(angle) * radius, Math.sin(angle) * radius);
@@ -123,11 +127,14 @@ export function mountPipes(
               volume = source.entities.add({
                 show: false,
                 polylineVolume: {
-                  positions: path.map(([lon, lat, height]) => Cesium.Cartesian3.fromDegrees(lon, lat, height)),
+                  positions: positions.map(([lon, lat, height]) => Cesium.Cartesian3.fromDegrees(lon, lat, height)),
                   shape,
                 },
               });
               pickTargets.set(volume, feature);
+              volumes += 1;
+            } else {
+              lines += 1;
             }
             pickTargets.set(flat, feature);
             drawings.push({ feature, flat, volume, color });
@@ -138,6 +145,7 @@ export function mountPipes(
         source.entities.resumeEvents();
       }
       handle.requestRender();
+      return { volumes, lines };
     },
     sync(summaries: GeoLibreLayerSummary[]) {
       const live = new Map(summaries.map((layer) => [layer.id, layer]));

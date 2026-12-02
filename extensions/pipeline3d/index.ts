@@ -1,14 +1,27 @@
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import manifest from "./plugin.json";
-import { isNetworkFeature, parseNetwork, positions } from "./data";
 import { mountPipes } from "./cesium";
+import { isNetworkFeature, parseNetwork, positions, type NetworkFeature } from "./data";
+import { createDisplayForm } from "./display-panel";
+import { readDisplay } from "./display";
+import { groundControls } from "./ground";
 
 const { id, name, version } = manifest;
+const vectorStyle = { strokeOpacity: 0, fillOpacity: 0, simpleStyleEnabled: false };
 let dispose: (() => void) | undefined;
+let refreshProject: (() => void) | undefined;
+
+function fieldNames(features: NetworkFeature[]) {
+  return new Set(features.flatMap((feature) => Object.keys(feature.properties ?? {})));
+}
 
 const plugin: GeoLibrePlugin = {
   id, name, version,
   engines: ["cesium"],
+  clearsStateOnProjectLoad: true,
+  applyProjectState() {
+    refreshProject?.();
+  },
   activate(app) {
     const handle = app.getCesiumScene?.();
     if (!handle?.primary || !app.registerRightPanel || !app.listLayers ||
@@ -18,62 +31,165 @@ const plugin: GeoLibrePlugin = {
     const snapshot = app.getProjectSnapshot;
     const registerLayer = app.registerExternalNativeLayer;
     const panel = document.createElement("div");
-    panel.style.cssText = "padding: 12px; display: grid; gap: 10px; align-content: start;";
-    panel.innerHTML = '<label>导入管线或管点 GeoJSON <input type="file" accept=".geojson,.json"></label>' +
-      '<label><input type="checkbox"> 管线 Z 为 WGS84 椭球高（米），且管径字段为外径（毫米）</label>' +
-      '<div><button type="button">二维</button> <button type="button">三维</button></div>' +
-      '<p role="status"></p><pre style="white-space: pre-wrap; overflow-wrap: anywhere;"></pre>';
+    panel.style.cssText = "padding:12px;display:grid;gap:12px;align-content:start;";
+    panel.innerHTML = '<label>选择管线或管点 GeoJSON <input type="file" accept=".geojson,.json"></label>' +
+      '<label>已导入管线图层 <select data-layer></select></label>' +
+      '<p data-edit hidden></p><div data-display></div>' +
+      '<fieldset><legend>地面与地下视角</legend>' +
+      '<label><input type="checkbox" data-underground> 开启地下视角</label><br>' +
+      '<label>地面透明度 <input type="range" min="0" max="100" value="0" data-transparency> <output>0%</output></label>' +
+      '<p data-ground-note hidden></p></fieldset>' +
+      '<p role="status"></p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;"></pre>';
     const fileInput = panel.querySelector<HTMLInputElement>('input[type="file"]')!;
-    const heights = panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const layerSelect = panel.querySelector<HTMLSelectElement>("[data-layer]")!;
+    const editLabel = panel.querySelector<HTMLElement>("[data-edit]")!;
     const status = panel.querySelector<HTMLElement>('[role="status"]')!;
     const attributes = panel.querySelector("pre")!;
-    const [twoD, threeD] = panel.querySelectorAll("button");
-    twoD.onclick = () => scene.morphTo2D(0);
-    threeD.onclick = () => scene.morphTo3D(0);
+    const display = createDisplayForm();
+    panel.querySelector("[data-display]")!.append(display.form);
 
-    const renderer = mountPipes(handle, (pipe) => {
-      attributes.textContent = pipe ? JSON.stringify(pipe.properties ?? {}, null, 2) : "";
+    const ground = groundControls(handle);
+    const underground = panel.querySelector<HTMLInputElement>("[data-underground]")!;
+    const transparency = panel.querySelector<HTMLInputElement>("[data-transparency]")!;
+    const transparencyValue = panel.querySelector("output")!;
+    const groundNote = panel.querySelector<HTMLElement>("[data-ground-note]")!;
+
+    function updateGround() {
+      const is3D = scene.mode === Cesium.SceneMode.SCENE3D;
+      ground.set(underground.checked && is3D, transparency.valueAsNumber / 100);
+      transparencyValue.value = transparency.value + "%";
+      groundNote.hidden = !underground.checked;
+      groundNote.textContent = is3D ? "缩放或倾斜相机可穿过地面。" : "在 Cesium 三维场景中可使用地下视角。";
+    }
+
+    underground.onchange = () => {
+      if (underground.checked && transparency.valueAsNumber === 0) transparency.value = "65";
+      updateGround();
+    };
+    transparency.oninput = updateGround;
+    const stopGroundMorph = scene.morphComplete.addEventListener(updateGround);
+    const renderer = mountPipes(handle, (feature) => {
+      attributes.textContent = feature ? JSON.stringify(feature.properties ?? {}, null, 2) : "";
     }, () => !app.getActiveMapTool?.());
-    const mounted = new Set<string>();
+    type StoredLayer = ReturnType<typeof snapshot>["layers"][number];
+    type LayerEntry = {
+      layer: StoredLayer;
+      features: NetworkFeature[];
+      fields: Set<string>;
+      display: ReturnType<typeof readDisplay>;
+      counts: ReturnType<typeof renderer.add>;
+    };
+    const mounted = new Map<string, LayerEntry>();
+    let draft: { name: string; data: ReturnType<typeof parseNetwork>; fields: Set<string>; lines: boolean } | undefined;
     let live = true;
 
-    function restore() {
+    function showEditor() {
+      const current = mounted.get(layerSelect.value);
+      const fields = draft?.fields ?? current?.fields;
+      display.form.hidden = !fields;
+      display.form.style.display = fields ? "grid" : "none";
+      editLabel.hidden = !draft;
+      if (draft) editLabel.textContent = draft.name;
+      if (fields) {
+        const lines = draft?.lines ?? true;
+        display.load(draft ? readDisplay(undefined, fields) : current!.display, fields, !!draft, lines);
+      }
+    }
+
+    function restore(preferred = layerSelect.value, reset = false) {
       const summaries = listLayers();
-      const ids = new Set(summaries.map((layer) => layer.id));
-      for (const key of mounted) {
-        if (!ids.has(key)) {
-          renderer.remove(key);
-          mounted.delete(key);
+      const layers = snapshot().layers.filter((layer) => layer.metadata.sourceKind === id);
+      const ids = new Set(layers.map((layer) => layer.id));
+      for (const key of mounted.keys()) {
+        if (ids.has(key)) continue;
+        renderer.remove(key);
+        mounted.delete(key);
+      }
+      const choices = [new Option("选择图层修改显示设置", "")];
+      for (const layer of layers) {
+        const previous = mounted.get(layer.id);
+        const legacy = layer.metadata.pipelineDisplay === undefined && layer.metadata.pipelineEllipsoidHeights === true;
+        const fields = previous && !reset ? previous.fields : fieldNames((layer.geojson?.features ?? []).filter(isNetworkFeature));
+        const config = readDisplay(layer.metadata.pipelineDisplay, fields, legacy);
+        let entry: LayerEntry;
+        if (previous && !reset && JSON.stringify(previous.display) === JSON.stringify(config)) {
+          entry = { ...previous, layer };
+        } else {
+          const features = (app.getLayerFeatures?.(layer.id) ?? layer.geojson?.features ?? []).filter(isNetworkFeature);
+          entry = { layer, features, fields, display: config, counts: renderer.add(layer.id, features, config) };
+        }
+        mounted.set(layer.id, entry);
+        if (entry.features.some((feature) => feature.geometry.type !== "Point")) {
+          choices.push(new Option(layer.name, layer.id));
         }
       }
-      for (const layer of snapshot().layers) {
-        if (layer.metadata.sourceKind !== id || mounted.has(layer.id)) continue;
-        const features = (layer.geojson?.features ?? []).filter(isNetworkFeature);
-        renderer.add(layer.id, features, layer.metadata.pipelineEllipsoidHeights === true);
-        mounted.add(layer.id);
-      }
+      layerSelect.replaceChildren(...choices);
+      layerSelect.value = preferred;
+      if (layerSelect.selectedIndex === -1) layerSelect.selectedIndex = 0;
+      layerSelect.disabled = choices.length === 1;
       renderer.sync(summaries);
-      status.textContent = mounted.size ? "当前工程管线图层 " + mounted.size : "请选择本地管线文件。";
+      showEditor();
+      status.textContent = mounted.size ? "当前工程管线图层 " + mounted.size : "请选择本地管线或管点文件。";
     }
+
+    layerSelect.onchange = () => {
+      draft = undefined;
+      showEditor();
+    };
 
     fileInput.onchange = async () => {
       const file = fileInput.files?.[0];
       if (!file) return;
-      const useHeights = heights.checked;
+      draft = undefined;
+      showEditor();
       fileInput.disabled = true;
       try {
         const data = parseNetwork(await file.text());
         if (!live) return;
-        registerLayer({
-          id: crypto.randomUUID(),
+        draft = {
           name: file.name.replace(/\.(geojson|json)$/i, ""),
-          geojson: data,
-          nativeLayerIds: [],
-          style: { strokeOpacity: 0, fillOpacity: 0, simpleStyleEnabled: false },
-          metadata: { sourceKind: id, pipelineEllipsoidHeights: useHeights },
-        });
-        restore();
-        const coords = data.features.flatMap(positions);
+          data,
+          fields: fieldNames(data.features),
+          lines: data.features.some((feature) => feature.geometry.type !== "Point"),
+        };
+        layerSelect.value = "";
+        status.textContent = "已读取 " + data.features.length + " 个要素。";
+        showEditor();
+      } catch (error) {
+        if (live) status.textContent = error instanceof SyntaxError ? "GeoJSON 格式无效。"
+          : error instanceof Error ? error.message : String(error);
+      } finally {
+        fileInput.value = "";
+        fileInput.disabled = false;
+      }
+    };
+
+    display.form.onsubmit = (event) => {
+      event.preventDefault();
+      const current = mounted.get(layerSelect.value);
+      const fields = draft?.fields ?? current?.fields;
+      if (!fields) return;
+      const config = display.read(fields);
+      const pending = draft;
+      draft = undefined;
+      const key = pending ? crypto.randomUUID() : current!.layer.id;
+      registerLayer(pending ? {
+        id: key,
+        name: pending.name,
+        geojson: pending.data,
+        nativeLayerIds: [],
+        style: vectorStyle,
+        metadata: { sourceKind: id, pipelineDisplay: config },
+      } : {
+        id: key,
+        name: current!.layer.name,
+        source: current!.layer.source,
+        nativeLayerIds: [],
+        metadata: { sourceKind: id, pipelineDisplay: config },
+      });
+      restore(key);
+      if (pending) {
+        const coords = pending.data.features.flatMap(positions);
         const extent = Cesium.Rectangle.fromCartesianArray(coords.map(([lon, lat]) =>
           Cesium.Cartesian3.fromDegrees(lon, lat),
         ));
@@ -87,12 +203,11 @@ const plugin: GeoLibrePlugin = {
           extent.north = Math.min(Math.PI / 2, extent.north + minMargin);
         }
         handle.camera.flyTo({ destination: extent, duration: 0 });
-      } catch (error) {
-        if (live) status.textContent = error instanceof SyntaxError ? "GeoJSON 格式无效。"
-          : error instanceof Error ? error.message : String(error);
-      } finally {
-        fileInput.value = "";
-        fileInput.disabled = false;
+      }
+      const counts = mounted.get(key)?.counts;
+      if (config.mode === "volume" && counts) {
+        status.textContent = "三维管体 " + counts.volumes + " 段，平面线 " + counts.lines + " 段。" +
+          (counts.lines ? "请核对 Z、地面高程和管径设置。" : "");
       }
     };
 
@@ -103,13 +218,22 @@ const plugin: GeoLibrePlugin = {
         return () => panel.remove();
       },
     });
-    const stopLayers = app.onLayersChanged?.(restore);
+    const stopLayers = app.onLayersChanged?.(() => restore());
     // The public layer event reports ids. Visibility and opacity can change independently.
     const timer = window.setInterval(() => renderer.sync(listLayers()), 250);
+    refreshProject = () => {
+      draft = undefined;
+      underground.checked = false;
+      transparency.value = "0";
+      updateGround();
+      restore("", true);
+    };
     dispose = () => {
       live = false;
       window.clearInterval(timer);
       stopLayers?.();
+      stopGroundMorph();
+      ground.restore();
       unregister();
       renderer.dispose();
     };
@@ -118,6 +242,7 @@ const plugin: GeoLibrePlugin = {
     return true;
   },
   deactivate() {
+    refreshProject = undefined;
     dispose?.();
     dispose = undefined;
   },

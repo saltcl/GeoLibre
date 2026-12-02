@@ -40,13 +40,6 @@ export function positions(feature: NetworkFeature): number[][] {
   return paths({ ...feature, geometry }).flat();
 }
 
-export function diameterMm(feature: NetworkFeature): number | undefined {
-  const value = feature.properties?.diameter_mm ?? feature.properties?.diameter;
-  if (typeof value !== "number" && typeof value !== "string") return undefined;
-  const diameter = Number(value);
-  return Number.isFinite(diameter) && diameter > 0 ? diameter : undefined;
-}
-
 function acceptsLegacyCrs(crs: unknown) {
   if (!isRecord(crs) || crs.type !== "name" || !isRecord(crs.properties)) return false;
   const name = crs.properties.name;
