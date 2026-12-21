@@ -34,6 +34,17 @@ export function isNetworkFeature(value: unknown): value is NetworkFeature {
     coordinates.length > 0 && coordinates.every(validPath);
 }
 
+export function isStandardNetwork(features: NetworkFeature[]) {
+  return features.some((feature) =>
+    feature.properties?.schema_version === "1.0" &&
+      feature.properties?.vertical_reference === "terrain-relative" ||
+    feature.geometry.type === "LineString" &&
+      typeof feature.properties?.diameter_mm === "number" &&
+      typeof feature.properties?.cover_depth_start_m === "number" &&
+      typeof feature.properties?.cover_depth_end_m === "number",
+  );
+}
+
 export function positions(feature: NetworkFeature): number[][] {
   const { geometry } = feature;
   if (geometry.type === "Point") return [geometry.coordinates];

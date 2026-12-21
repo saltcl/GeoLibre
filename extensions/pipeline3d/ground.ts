@@ -6,6 +6,7 @@ export function groundControls({ Cesium, scene, viewer, requestRender }: SceneHa
   const globe = scene.globe;
   const camera = scene.screenSpaceCameraController;
   const originalCollision = camera.enableCollisionDetection;
+  const originalDepthTest = globe?.depthTestAgainstTerrain;
   const saved = globe?.translucency;
   const original = saved && {
     enabled: saved.enabled,
@@ -21,18 +22,16 @@ export function groundControls({ Cesium, scene, viewer, requestRender }: SceneHa
     if (!active || viewer.isDestroyed()) return;
     active = false;
     camera.enableCollisionDetection = originalCollision;
+    if (globe && originalDepthTest !== undefined) globe.depthTestAgainstTerrain = originalDepthTest;
     if (saved && original) Object.assign(saved, original);
     requestRender();
   }
 
   return {
     set(underground: boolean, transparency: number) {
-      if (!underground && transparency === 0) {
-        restore();
-        return;
-      }
       active = true;
       camera.enableCollisionDetection = underground ? false : originalCollision;
+      if (globe) globe.depthTestAgainstTerrain = true;
       if (saved) {
         saved.enabled = transparency > 0;
         saved.frontFaceAlpha = 1 - transparency;

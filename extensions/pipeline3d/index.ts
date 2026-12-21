@@ -1,7 +1,7 @@
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import manifest from "./plugin.json";
 import { mountPipes } from "./cesium";
-import { isNetworkFeature, parseNetwork, positions, type NetworkFeature } from "./data";
+import { isNetworkFeature, isRecord, isStandardNetwork, parseNetwork, positions, type NetworkFeature } from "./data";
 import { createDisplayForm } from "./display-panel";
 import { readDisplay } from "./display";
 import { groundControls } from "./ground";
@@ -10,23 +10,25 @@ const { id, name, version } = manifest;
 const vectorStyle = { strokeOpacity: 0, fillOpacity: 0, simpleStyleEnabled: false };
 let dispose: (() => void) | undefined;
 let refreshProject: (() => void) | undefined;
+let groundView = { underground: false, transparency: 0 };
 
 function fieldNames(features: NetworkFeature[]) {
   return new Set(features.flatMap((feature) => Object.keys(feature.properties ?? {})));
-}
-
-function isStandardNetwork(features: NetworkFeature[]) {
-  return features.some((feature) =>
-    feature.properties?.schema_version === "1.0" &&
-    feature.properties?.vertical_reference === "terrain-relative",
-  );
 }
 
 const plugin: GeoLibrePlugin = {
   id, name, version,
   engines: ["cesium"],
   clearsStateOnProjectLoad: true,
-  applyProjectState() {
+  getProjectState() {
+    return groundView.underground || groundView.transparency ? { ...groundView } : undefined;
+  },
+  applyProjectState(_app, state) {
+    groundView = {
+      underground: isRecord(state) && state.underground === true,
+      transparency: isRecord(state) && typeof state.transparency === "number" &&
+        Number.isFinite(state.transparency) ? Math.round(Math.max(0, Math.min(100, state.transparency))) : 0,
+    };
     refreshProject?.();
   },
   activate(app) {
@@ -65,10 +67,17 @@ const plugin: GeoLibrePlugin = {
 
     function updateGround() {
       const is3D = scene.mode === Cesium.SceneMode.SCENE3D;
+      groundView = { underground: underground.checked, transparency: transparency.valueAsNumber };
       ground.set(underground.checked && is3D, transparency.valueAsNumber / 100);
       transparencyValue.value = transparency.value + "%";
       groundNote.hidden = !underground.checked;
       groundNote.textContent = is3D ? "缩放或倾斜相机可穿过地面。" : "在 Cesium 三维场景中可使用地下视角。";
+    }
+
+    function restoreGround() {
+      underground.checked = groundView.underground;
+      transparency.value = String(groundView.transparency);
+      updateGround();
     }
 
     underground.onchange = () => {
@@ -257,10 +266,8 @@ const plugin: GeoLibrePlugin = {
     const timer = window.setInterval(() => renderer.sync(listLayers()), 500);
     refreshProject = () => {
       draft = undefined;
-      underground.checked = false;
-      transparency.value = "0";
-      updateGround();
-      restore("", true);
+      restoreGround();
+      void restore("", true);
     };
     dispose = () => {
       live = false;
@@ -272,7 +279,8 @@ const plugin: GeoLibrePlugin = {
       unregister();
       renderer.dispose();
     };
-    restore();
+    restoreGround();
+    void restore();
     app.openRightPanel?.(id);
     return true;
   },
