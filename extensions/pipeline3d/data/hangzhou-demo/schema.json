@@ -35,7 +35,7 @@
       "properties": {
         "schema_version": { "const": "1.0" },
         "network_id": { "type": "string", "minLength": 1 },
-        "utility_type": { "type": "string", "enum": ["electricity", "potable-water", "district-heating"] },
+        "utility_type": { "type": "string", "enum": ["electricity", "potable-water", "district-heating", "water", "sewer", "gas", "power", "telecom", "heating", "industrial", "gallery"] },
         "utility_label_zh": { "type": "string", "minLength": 1 },
         "vertical_reference": { "const": "terrain-relative" },
         "status": { "type": "string", "enum": ["active", "inactive", "maintenance"] },
@@ -75,7 +75,12 @@
                 "material": { "type": "string", "minLength": 1 },
                 "outer_diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
                 "burial_depth_m": { "type": "number", "exclusiveMinimum": 0 },
-                "position_reference": { "const": "centerline" },
+                "position_reference": { "enum": ["centerline", "crown"] },
+                "cover_depth_start_m": { "type": "number", "minimum": 0 },
+                "cover_depth_end_m": { "type": "number", "minimum": 0 },
+                "shape_type": { "enum": ["circular", "rectangular"] },
+                "width_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "height_mm": { "type": "number", "exclusiveMinimum": 0 },
                 "start_node_id": { "type": "string", "minLength": 1 },
                 "end_node_id": { "type": "string", "minLength": 1 },
                 "length_m": { "type": "number", "exclusiveMinimum": 0 }
@@ -104,11 +109,16 @@
             { "$ref": "#/$defs/commonProperties" },
             {
               "type": "object",
-              "required": ["feature_kind", "node_id", "node_type", "node_position", "position_reference", "burial_depth_m"],
+              "required": ["feature_kind", "node_id", "node_type", "position_reference", "burial_depth_m"],
               "properties": {
                 "feature_kind": { "const": "node" },
                 "node_id": { "type": "string", "minLength": 1 },
-                "node_type": { "type": "string", "enum": ["valve", "access-chamber", "pump-station", "meter", "junction"] },
+                "node_type": { "type": "string", "enum": ["valve", "access-chamber", "pump-station", "meter", "junction", "connection", "hydrant", "manhole"] },
+                "node_symbol": { "enum": ["sphere", "box", "cylinder"] },
+                "node_diameter_m": { "type": "number", "exclusiveMinimum": 0 },
+                "node_height_m": { "type": "number", "exclusiveMinimum": 0 },
+                "model_key": { "enum": ["valve", "manhole", "hydrant"] },
+                "anchor_offset_m": { "type": "number" },
                 "node_position": { "type": "string", "enum": ["surface", "buried"] },
                 "position_reference": { "type": "string", "enum": ["surface", "buried"] },
                 "burial_depth_m": { "type": "number", "minimum": 0 }
