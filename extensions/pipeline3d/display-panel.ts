@@ -6,7 +6,7 @@ export function createDisplayForm() {
   form.innerHTML = '<label data-mode>管线显示方式 <select name="mode"><option value="flat">二维平面</option><option value="volume">三维管体</option></select></label>' +
     '<div data-volume style="display:grid;gap:8px">' +
     '<label>Z 来源 <select name="zField"></select></label>' +
-    '<label>Z 含义（米） <select name="zMode"><option value="unknown">未确认</option><option value="ellipsoid">WGS84 椭球高</option><option value="depth-positive">埋深（向下为正）</option><option value="depth-negative">埋深（向下为负）</option></select></label>' +
+    '<label>Z 含义（米） <select name="zMode"><option value="unknown">未确认</option><option value="ellipsoid">WGS84 椭球高</option><option value="depth-positive">埋深（向下为正）</option><option value="depth-negative">埋深（向下为负）</option><option value="terrain-relative">相对当前地形的正埋深</option></select></label>' +
     '<label>Z 对应位置 <select name="zReference"><option value="center">中心线</option><option value="top">管顶</option><option value="bottom">管底</option></select></label>' +
     '<div data-depth style="display:grid;gap:8px"><label>地面椭球高来源 <select name="groundField"></select></label>' +
     '<label>地面椭球高（米） <input name="groundHeight" type="number" step="any"></label></div>' +
@@ -57,8 +57,8 @@ export function createDisplayForm() {
       control("mode").parentElement!.hidden = !lines;
       refresh();
     },
-    read(fields: Set<string>) {
-      return readDisplay(Object.fromEntries(new FormData(form)), fields);
+    read(fields: Set<string>, standard = false) {
+      return readDisplay(Object.fromEntries(new FormData(form)), fields, false, standard);
     },
   };
 }

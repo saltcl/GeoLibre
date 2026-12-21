@@ -2,7 +2,7 @@ import { isRecord, type NetworkFeature } from "./data";
 
 export type LayerDisplay = {
   mode: "flat" | "volume";
-  zMode: "unknown" | "ellipsoid" | "depth-positive" | "depth-negative";
+  zMode: "unknown" | "ellipsoid" | "depth-positive" | "depth-negative" | "terrain-relative";
   zField: string;
   zReference: "center" | "top" | "bottom";
   groundHeight: number | null;
@@ -20,7 +20,12 @@ export function readNumber(value: unknown): number | null {
   return Number.isFinite(number) ? number : null;
 }
 
-export function readDisplay(value: unknown, fields: Set<string>, legacy = false): LayerDisplay {
+export function readDisplay(
+  value: unknown,
+  fields: Set<string>,
+  legacy = false,
+  standard = false,
+): LayerDisplay {
   const options = isRecord(value) ? value : {};
   const text = (key: string) => typeof options[key] === "string" ? options[key] : "";
   const z = options.zMode;
@@ -28,23 +33,32 @@ export function readDisplay(value: unknown, fields: Set<string>, legacy = false)
   const unit = options.diameterUnit;
   const scale = readNumber(options.displayScale);
   return {
-    mode: options.mode === "volume" || (options.mode === undefined && legacy) ? "volume" : "flat",
-    zMode: z === "ellipsoid" || z === "depth-positive" || z === "depth-negative" ? z : legacy ? "ellipsoid" : "unknown",
-    zField: text("zField"),
+    mode: options.mode === "volume" || (options.mode === undefined && (legacy || standard)) ? "volume" : "flat",
+    zMode: z === "ellipsoid" || z === "depth-positive" || z === "depth-negative" || z === "terrain-relative"
+      ? z : legacy ? "ellipsoid" : standard ? "terrain-relative" : "unknown",
+    zField: typeof options.zField === "string" ? options.zField
+      : standard && fields.has("burial_depth_m") ? "burial_depth_m" : "",
     zReference: options.zReference === "top" || options.zReference === "bottom" ? options.zReference : "center",
     groundHeight: readNumber(options.groundHeight),
     groundField: text("groundField"),
     diameterField: typeof options.diameterField === "string" ? options.diameterField
+      : standard && fields.has("outer_diameter_mm") ? "outer_diameter_mm"
       : ["diameter_mm", "diameter", "diameter_m"].find((field) => fields.has(field)) ?? "",
     diameterUnit: unit === "mm" || unit === "cm" || unit === "m" ? unit
       : !fields.has("diameter_mm") && !fields.has("diameter") && fields.has("diameter_m") ? "m" : "mm",
-    diameterKind: kind === "outside" || kind === "inside" || kind === "display" ? kind : legacy ? "outside" : "unknown",
+    diameterKind: kind === "outside" || kind === "inside" || kind === "display"
+      ? kind : legacy || standard ? "outside" : "unknown",
     wallMm: readNumber(options.wallMm),
     displayScale: scale === 5 || scale === 20 || scale === 50 ? scale : 1,
   };
 }
 
-export function pipeVolume(feature: NetworkFeature, path: number[][], config: LayerDisplay) {
+export function pipeVolume(
+  feature: NetworkFeature,
+  path: number[][],
+  config: LayerDisplay,
+  terrainHeights?: readonly (number | null)[],
+) {
   if (config.mode !== "volume" || config.zMode === "unknown" || config.diameterKind === "unknown") return;
   const props = feature.properties;
   const diameter = readNumber(props?.[config.diameterField]);
@@ -55,11 +69,17 @@ export function pipeVolume(feature: NetworkFeature, path: number[][], config: La
   if (!Number.isFinite(radius) || radius <= 0) return;
   const ground = config.groundField ? readNumber(props?.[config.groundField]) : config.groundHeight;
   const positions: [number, number, number][] = [];
-  for (const [lon, lat, z] of path) {
-    const value = readNumber(config.zField ? props?.[config.zField] : z);
+  for (const [index, [lon, lat, z]] of path.entries()) {
+    const value = config.zMode === "terrain-relative"
+      ? readNumber(props?.[config.zField])
+      : readNumber(config.zField ? props?.[config.zField] : z);
     if (value === null) return;
     let height = value;
-    if (config.zMode !== "ellipsoid") {
+    if (config.zMode === "terrain-relative") {
+      const terrain = terrainHeights?.[index];
+      if (terrain === null || terrain === undefined) return;
+      height = terrain - value;
+    } else if (config.zMode !== "ellipsoid") {
       const depth = config.zMode === "depth-positive" ? value : -value;
       if (ground === null || depth < 0) return;
       height = ground - depth;

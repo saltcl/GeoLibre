@@ -1,11 +1,13 @@
 import type { Entity } from "@cesium/engine";
 import type { GeoLibreAppAPI, GeoLibreLayerSummary } from "@geolibre/plugins";
 import { isRecord, paths, type NetworkFeature } from "./data";
-import { pipeVolume, type LayerDisplay } from "./display";
+import { pipeVolume, readNumber, type LayerDisplay } from "./display";
 
 type SceneHandle = NonNullable<ReturnType<NonNullable<GeoLibreAppAPI["getCesiumScene"]>>>;
+const TERRAIN_SAMPLE_TIMEOUT_MS = 15_000;
 
 const TYPE_COLORS = new Map([
+  ["electricity", "#a855f7"], ["potable-water", "#1687e8"], ["district-heating", "#f97316"],
   ["water", "#0078ff"], ["sewer", "#996747"], ["gas", "#ffa500"],
   ["electric", "#a855f7"], ["telecom", "#9858df"], ["heat", "#f97316"],
   ["给水", "#0078ff"], ["排水", "#996747"], ["燃气", "#f44336"],
@@ -33,10 +35,12 @@ export function mountPipes(
     centerline: [number, number, number][];
     radius: number;
   };
-  type Drawing = { feature: NetworkFeature; flat: Entity; tube?: Tube; color: string };
-  type LayerDrawing = { drawings: Drawing[]; visible?: boolean; opacity?: number };
+  type Drawing = { feature: NetworkFeature; flat: Entity; tube?: Tube; path?: number[][]; color: string };
+  type LayerDrawing = { drawings: Drawing[]; visible: boolean; opacity: number };
   const layers = new Map<string, LayerDrawing>();
   const pickTargets = new Map<Entity, NetworkFeature>();
+  const revisions = new Map<string, number>();
+  const pendingLayers = new Set<string>();
   let selected: NetworkFeature | undefined;
 
   function refresh(layer: LayerDrawing) {
@@ -72,6 +76,8 @@ export function mountPipes(
   }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
   function remove(id: string) {
+    revisions.set(id, (revisions.get(id) ?? 0) + 1);
+    pendingLayers.delete(id);
     const layer = layers.get(id);
     if (!layer) return;
     for (const { feature, flat, tube } of layer.drawings) {
@@ -91,22 +97,30 @@ export function mountPipes(
   }
 
   return {
-    add(id: string, features: NetworkFeature[], display: LayerDisplay) {
+    async add(id: string, features: NetworkFeature[], display: LayerDisplay) {
       remove(id);
+      const revision = revisions.get(id)!;
+      pendingLayers.add(id);
       const drawings: Drawing[] = [];
-      let volumes = 0;
-      let lines = 0;
+      const layer: LayerDrawing = { drawings, visible: true, opacity: 1 };
       source.entities.suspendEvents();
       try {
         for (const feature of features) {
           const { geometry, properties } = feature;
-          const color = TYPE_COLORS.get(String(properties?.pipe_type ?? properties?.type)) ?? "#38bdf8";
+          const color = TYPE_COLORS.get(
+            String(properties?.utility_type ?? properties?.pipe_type ?? properties?.type),
+          ) ?? "#38bdf8";
           if (geometry.type === "Point") {
             const [lon, lat] = geometry.coordinates;
+            const buried = properties?.position_reference === "buried";
             const flat = source.entities.add({
-              show: false,
+              show: true,
               position: Cesium.Cartesian3.fromDegrees(lon, lat),
-              point: { pixelSize: 7, heightReference: Cesium.HeightReference.CLAMP_TO_GROUND },
+              point: {
+                pixelSize: buried ? 5 : 8,
+                color: Cesium.Color.fromCssColorString(color),
+                heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+              },
             });
             pickTargets.set(flat, feature);
             drawings.push({ feature, flat, color });
@@ -114,49 +128,143 @@ export function mountPipes(
           }
           for (const path of paths({ ...feature, geometry })) {
             const flat = source.entities.add({
-              show: false,
+              show: true,
               polyline: {
                 positions: path.map(([lon, lat]) => Cesium.Cartesian3.fromDegrees(lon, lat)),
                 width: 4,
                 clampToGround: true,
               },
             });
-            let tube: Tube | undefined;
-            const geometry = pipeVolume(feature, path, display);
-            if (geometry) {
-              const radius = geometry.radius * display.displayScale;
-              const positions = geometry.positions.map(([lon, lat, height]) =>
-                // Cesium places the bottom of the swept shape at the input height.
-                Cesium.Cartesian3.fromDegrees(lon, lat, height - radius),
-              );
-              const shape = Array.from({ length: 24 }, (_, i) => {
-                const angle = i * Math.PI / 12;
-                return new Cesium.Cartesian2(Math.cos(angle) * radius, Math.sin(angle) * radius);
-              });
-              const entity = source.entities.add({
-                show: false,
-                polylineVolume: {
-                  positions,
-                  shape,
-                  granularity: Cesium.Math.toRadians(0.005),
-                },
-              });
-              tube = { entity, centerline: geometry.positions, radius };
-              pickTargets.set(entity, feature);
-              volumes += 1;
-            } else {
-              lines += 1;
-            }
             pickTargets.set(flat, feature);
-            drawings.push({ feature, flat, tube, color });
+            drawings.push({ feature, flat, path, color });
           }
         }
-        layers.set(id, { drawings });
+        layers.set(id, layer);
       } finally {
         source.entities.resumeEvents();
       }
+      refresh(layer);
       handle.requestRender();
-      return { volumes, lines };
+
+      const requiresTerrain = display.zMode === "terrain-relative" ||
+        features.some((feature) => feature.geometry.type === "Point" &&
+          feature.properties?.position_reference === "buried");
+      const terrainHeights = new Map<string, number | null>();
+      if (requiresTerrain) {
+        const provider = scene.terrainProvider;
+        if (provider?.availability) {
+          const locations = new Map<string, InstanceType<typeof Cesium.Cartographic>>();
+          for (const feature of features) {
+            const coordinates = feature.geometry.type === "Point"
+              ? feature.properties?.position_reference === "buried" ? [feature.geometry.coordinates] : []
+              : display.zMode === "terrain-relative"
+                ? paths({ ...feature, geometry: feature.geometry }).flat()
+                : [];
+            for (const [lon, lat] of coordinates) {
+              const key = lon.toFixed(7) + "," + lat.toFixed(7);
+              if (!locations.has(key)) locations.set(key, Cesium.Cartographic.fromDegrees(lon, lat));
+            }
+          }
+          const entries = [...locations.entries()];
+          let timeoutId: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const sampled = await Promise.race([
+              Cesium.sampleTerrainMostDetailed(
+                provider,
+                entries.map(([, position]) => position),
+                false,
+              ),
+              new Promise<null>((resolve) => {
+                timeoutId = setTimeout(() => resolve(null), TERRAIN_SAMPLE_TIMEOUT_MS);
+              }),
+            ]);
+            if (sampled) {
+              for (let index = 0; index < entries.length; index++) {
+                terrainHeights.set(entries[index][0], sampled[index]?.height ?? null);
+              }
+            } else {
+              for (const [key] of entries) terrainHeights.set(key, null);
+            }
+          } catch {
+            for (const [key] of entries) terrainHeights.set(key, null);
+          } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+          }
+        } else {
+          for (const feature of features) {
+            const coordinates = feature.geometry.type === "Point"
+              ? feature.properties?.position_reference === "buried" ? [feature.geometry.coordinates] : []
+              : display.zMode === "terrain-relative"
+                ? paths({ ...feature, geometry: feature.geometry }).flat()
+                : [];
+            for (const [lon, lat] of coordinates) {
+              terrainHeights.set(lon.toFixed(7) + "," + lat.toFixed(7), null);
+            }
+          }
+        }
+      }
+      if (revisions.get(id) !== revision || disposed) {
+        return { volumes: 0, lines: 0, terrainMissing: false };
+      }
+      let volumes = 0;
+      let lines = 0;
+      let terrainMissing = false;
+      source.entities.suspendEvents();
+      try {
+        for (const drawing of drawings) {
+          const { feature, flat, path } = drawing;
+          if (!path) {
+            if (feature.properties?.position_reference !== "buried") continue;
+            const [lon, lat] = feature.geometry.type === "Point" ? feature.geometry.coordinates : [0, 0];
+            const ground = terrainHeights.get(lon.toFixed(7) + "," + lat.toFixed(7));
+            const depth = readNumber(feature.properties?.burial_depth_m);
+            if (ground === null || ground === undefined || depth === null) {
+              terrainMissing = true;
+              continue;
+            }
+            flat.position = new Cesium.ConstantPositionProperty(
+              Cesium.Cartesian3.fromDegrees(lon, lat, ground - depth),
+            );
+            flat.point!.heightReference = new Cesium.ConstantProperty(Cesium.HeightReference.NONE);
+            continue;
+          }
+          const sampled = display.zMode === "terrain-relative"
+            ? path.map(([lon, lat]) => terrainHeights.get(lon.toFixed(7) + "," + lat.toFixed(7)) ?? null)
+            : undefined;
+          if (sampled?.some((height) => height === null)) terrainMissing = true;
+          const volumeGeometry = pipeVolume(feature, path, display, sampled);
+          if (!volumeGeometry) {
+            lines += 1;
+            continue;
+          }
+          const radius = volumeGeometry.radius * display.displayScale;
+          const positions = volumeGeometry.positions.map(([lon, lat, height]) =>
+            // Cesium places the bottom of the swept shape at the input height.
+            Cesium.Cartesian3.fromDegrees(lon, lat, height - radius),
+          );
+          const shape = Array.from({ length: 24 }, (_, index) => {
+            const angle = index * Math.PI / 12;
+            return new Cesium.Cartesian2(Math.cos(angle) * radius, Math.sin(angle) * radius);
+          });
+          const entity = source.entities.add({
+            show: false,
+            polylineVolume: {
+              positions,
+              shape,
+              granularity: Cesium.Math.toRadians(0.005),
+            },
+          });
+          drawing.tube = { entity, centerline: volumeGeometry.positions, radius };
+          pickTargets.set(entity, feature);
+          volumes += 1;
+        }
+      } finally {
+        source.entities.resumeEvents();
+      }
+      refresh(layer);
+      pendingLayers.delete(id);
+      handle.requestRender();
+      return { volumes, lines, terrainMissing };
     },
     focus(id: string) {
       const layer = layers.get(id);
@@ -187,6 +295,9 @@ export function mountPipes(
     },
     sync(summaries: GeoLibreLayerSummary[]) {
       const live = new Map(summaries.map((layer) => [layer.id, layer]));
+      for (const id of pendingLayers) {
+        if (!live.has(id)) remove(id);
+      }
       let changed = false;
       for (const [id, layer] of layers) {
         const summary = live.get(id);

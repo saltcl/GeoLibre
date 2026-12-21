@@ -15,6 +15,13 @@ function fieldNames(features: NetworkFeature[]) {
   return new Set(features.flatMap((feature) => Object.keys(feature.properties ?? {})));
 }
 
+function isStandardNetwork(features: NetworkFeature[]) {
+  return features.some((feature) =>
+    feature.properties?.schema_version === "1.0" &&
+    feature.properties?.vertical_reference === "terrain-relative",
+  );
+}
+
 const plugin: GeoLibrePlugin = {
   id, name, version,
   engines: ["cesium"],
@@ -79,7 +86,7 @@ const plugin: GeoLibrePlugin = {
       features: NetworkFeature[];
       fields: Set<string>;
       display: ReturnType<typeof readDisplay>;
-      counts: ReturnType<typeof renderer.add>;
+      counts: Awaited<ReturnType<typeof renderer.add>>;
     };
     const mounted = new Map<string, LayerEntry>();
     let draft: { name: string; data: ReturnType<typeof parseNetwork>; fields: Set<string>; lines: boolean } | undefined;
@@ -105,11 +112,14 @@ const plugin: GeoLibrePlugin = {
       if (draft) editLabel.textContent = draft.name;
       if (fields) {
         const lines = draft?.lines ?? true;
-        display.load(draft ? readDisplay(undefined, fields) : current!.display, fields, !!draft, lines);
+        display.load(draft ? readDisplay(undefined, fields, false, isStandardNetwork(draft.data.features))
+          : current!.display, fields, !!draft, lines);
       }
     }
 
-    function restore(preferred = layerSelect.value, reset = false) {
+    let restoreGeneration = 0;
+    async function restore(preferred = layerSelect.value, reset = false) {
+      const generation = ++restoreGeneration;
       const summaries = listLayers();
       const layers = snapshot().layers.filter((layer) => layer.metadata.sourceKind === id);
       const ids = new Set(layers.map((layer) => layer.id));
@@ -122,27 +132,38 @@ const plugin: GeoLibrePlugin = {
       for (const layer of layers) {
         const previous = mounted.get(layer.id);
         const legacy = layer.metadata.pipelineDisplay === undefined && layer.metadata.pipelineEllipsoidHeights === true;
-        const fields = previous && !reset ? previous.fields : fieldNames((layer.geojson?.features ?? []).filter(isNetworkFeature));
-        const config = readDisplay(layer.metadata.pipelineDisplay, fields, legacy);
+        const features = previous && !reset
+          ? previous.features
+          : (app.getLayerFeatures?.(layer.id) ?? layer.geojson?.features ?? []).filter(isNetworkFeature);
+        const fields = previous && !reset ? previous.fields : fieldNames(features);
+        const standard = isStandardNetwork(features);
+        const config = readDisplay(layer.metadata.pipelineDisplay, fields, legacy, standard);
         let entry: LayerEntry;
         if (previous && !reset && JSON.stringify(previous.display) === JSON.stringify(config)) {
           entry = { ...previous, layer };
         } else {
-          const features = (app.getLayerFeatures?.(layer.id) ?? layer.geojson?.features ?? []).filter(isNetworkFeature);
-          entry = { layer, features, fields, display: config, counts: renderer.add(layer.id, features, config) };
+          if (standard) status.textContent = "正在读取 Cesium 地形并定位管线……";
+          const counts = await renderer.add(layer.id, features, config);
+          if (!live || generation !== restoreGeneration) return;
+          entry = { layer, features, fields, display: config, counts };
         }
         mounted.set(layer.id, entry);
         if (entry.features.some((feature) => feature.geometry.type !== "Point")) {
           choices.push(new Option(layer.name, layer.id));
         }
       }
+      if (!live || generation !== restoreGeneration) return;
       layerSelect.replaceChildren(...choices);
       layerSelect.value = preferred;
       if (layerSelect.selectedIndex === -1) layerSelect.selectedIndex = 0;
       layerSelect.disabled = choices.length === 1;
       renderer.sync(summaries);
       showEditor();
-      status.textContent = mounted.size ? "当前工程管线图层 " + mounted.size : "请选择本地管线或管点文件。";
+      const missingTerrain = [...mounted.values()].some((item) => item.counts.terrainMissing);
+      status.textContent = mounted.size
+        ? "当前工程管线图层 " + mounted.size +
+          (missingTerrain ? "。部分管段没有可用地形，暂按地面线显示。" : "")
+        : "请选择本地管线或管点文件。";
     }
 
     layerSelect.onchange = () => {
@@ -182,8 +203,10 @@ const plugin: GeoLibrePlugin = {
       const current = mounted.get(layerSelect.value);
       const fields = draft?.fields ?? current?.fields;
       if (!fields) return;
-      const config = display.read(fields);
       const pending = draft;
+      const standard = pending ? isStandardNetwork(pending.data.features)
+        : isStandardNetwork(current!.features);
+      const config = display.read(fields, standard);
       draft = undefined;
       const key = pending ? crypto.randomUUID() : current!.layer.id;
       registerLayer(pending ? {
@@ -200,7 +223,7 @@ const plugin: GeoLibrePlugin = {
         nativeLayerIds: [],
         metadata: { sourceKind: id, pipelineDisplay: config },
       });
-      restore(key);
+      void restore(key);
       if (pending) {
         const coords = pending.data.features.flatMap(positions);
         const extent = Cesium.Rectangle.fromCartesianArray(coords.map(([lon, lat]) =>
@@ -217,11 +240,6 @@ const plugin: GeoLibrePlugin = {
         }
         handle.camera.flyTo({ destination: extent, duration: 0 });
       }
-      const counts = mounted.get(key)?.counts;
-      if (config.mode === "volume" && counts) {
-        status.textContent = "三维管体 " + counts.volumes + " 段，平面线 " + counts.lines + " 段。" +
-          (counts.lines ? "请核对 Z、地面高程和管径设置。" : "");
-      }
     };
 
     const unregister = app.registerRightPanel({
@@ -231,9 +249,12 @@ const plugin: GeoLibrePlugin = {
         return () => panel.remove();
       },
     });
-    const stopLayers = app.onLayersChanged?.(() => restore());
+    const stopLayers = app.onLayersChanged?.(() => void restore());
+    const stopTerrain = scene.terrainProviderChanged.addEventListener(() => {
+      void restore(layerSelect.value, true);
+    });
     // The public layer event reports ids. Visibility and opacity can change independently.
-    const timer = window.setInterval(() => renderer.sync(listLayers()), 250);
+    const timer = window.setInterval(() => renderer.sync(listLayers()), 500);
     refreshProject = () => {
       draft = undefined;
       underground.checked = false;
@@ -245,6 +266,7 @@ const plugin: GeoLibrePlugin = {
       live = false;
       window.clearInterval(timer);
       stopLayers?.();
+      stopTerrain();
       stopGroundMorph();
       ground.restore();
       unregister();

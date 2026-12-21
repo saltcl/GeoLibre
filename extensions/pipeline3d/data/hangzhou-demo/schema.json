@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://geolibre.app/schemas/hz-utility/1.0",
+  "title": "HZ Utility Network GeoJSON",
+  "description": "杭州管线与管点字段标准。水平路线坐标为 WGS84 经度和纬度，竖向管线位置由当前 Cesium 地形减正埋深计算。演示文件所含管线位置是模拟数据。",
+  "type": "object",
+  "required": ["type", "pipeline_schema", "features"],
+  "properties": {
+    "type": { "const": "FeatureCollection" },
+    "pipeline_schema": { "const": "hz-utility/1.0" },
+    "synthetic": { "type": "boolean" },
+    "features": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/pipeFeature" },
+          { "$ref": "#/$defs/nodeFeature" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "horizontalPosition": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": -180, "maximum": 180 },
+        { "type": "number", "minimum": -90, "maximum": 90 }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "commonProperties": {
+      "type": "object",
+      "required": ["schema_version", "network_id", "utility_type", "utility_label_zh", "vertical_reference", "status", "owner"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "network_id": { "type": "string", "minLength": 1 },
+        "utility_type": { "type": "string", "enum": ["electricity", "potable-water", "district-heating"] },
+        "utility_label_zh": { "type": "string", "minLength": 1 },
+        "vertical_reference": { "const": "terrain-relative" },
+        "status": { "type": "string", "enum": ["active", "inactive", "maintenance"] },
+        "owner": { "type": "string", "minLength": 1 },
+        "install_year": { "type": ["integer", "null"], "minimum": 1800 }
+      },
+      "additionalProperties": true
+    },
+    "pipeFeature": {
+      "type": "object",
+      "required": ["type", "id", "geometry", "properties"],
+      "properties": {
+        "type": { "const": "Feature" },
+        "id": { "type": ["string", "number"] },
+        "geometry": {
+          "type": "object",
+          "required": ["type", "coordinates"],
+          "properties": {
+            "type": { "const": "LineString" },
+            "coordinates": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/horizontalPosition" },
+              "minItems": 2
+            }
+          }
+        },
+        "properties": {
+          "allOf": [
+            { "$ref": "#/$defs/commonProperties" },
+            {
+              "type": "object",
+              "required": ["feature_kind", "pipe_id", "parent_pipe_id", "material", "outer_diameter_mm", "burial_depth_m", "position_reference", "start_node_id", "end_node_id", "length_m"],
+              "properties": {
+                "feature_kind": { "const": "pipe" },
+                "pipe_id": { "type": "string", "minLength": 1 },
+                "parent_pipe_id": { "type": "string", "minLength": 1 },
+                "material": { "type": "string", "minLength": 1 },
+                "outer_diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+                "burial_depth_m": { "type": "number", "exclusiveMinimum": 0 },
+                "position_reference": { "const": "centerline" },
+                "start_node_id": { "type": "string", "minLength": 1 },
+                "end_node_id": { "type": "string", "minLength": 1 },
+                "length_m": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "nodeFeature": {
+      "type": "object",
+      "required": ["type", "id", "geometry", "properties"],
+      "properties": {
+        "type": { "const": "Feature" },
+        "id": { "type": ["string", "number"] },
+        "geometry": {
+          "type": "object",
+          "required": ["type", "coordinates"],
+          "properties": {
+            "type": { "const": "Point" },
+            "coordinates": { "$ref": "#/$defs/horizontalPosition" }
+          }
+        },
+        "properties": {
+          "allOf": [
+            { "$ref": "#/$defs/commonProperties" },
+            {
+              "type": "object",
+              "required": ["feature_kind", "node_id", "node_type", "node_position", "position_reference", "burial_depth_m"],
+              "properties": {
+                "feature_kind": { "const": "node" },
+                "node_id": { "type": "string", "minLength": 1 },
+                "node_type": { "type": "string", "enum": ["valve", "access-chamber", "pump-station", "meter", "junction"] },
+                "node_position": { "type": "string", "enum": ["surface", "buried"] },
+                "position_reference": { "type": "string", "enum": ["surface", "buried"] },
+                "burial_depth_m": { "type": "number", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
