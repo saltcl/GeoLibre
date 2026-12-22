@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, it } from "node:test";
 import {
   __resetZarrTimeAttributeCacheForTests,
@@ -8,7 +10,7 @@ import {
   pickTimeDimension,
   pointSeriesFromQueryResult,
   readCoordinateTimeAttributes,
-  resolveZarrSelectorDates,
+  resolveZarrSelector,
   resolveZarrTimeAxis,
   zarrIndexSeriesSelector,
   zarrPointValue,
@@ -117,6 +119,15 @@ describe("pickTimeDimension", () => {
 
   it("accepts an unconventional name whose values already read as timestamps", () => {
     assert.equal(pickTimeDimension({ epoch: ["2020-01-01", "2020-01-02"] }), "epoch");
+  });
+
+  it("leaves string labels that merely parse as dates alone", () => {
+    assert.equal(pickTimeDimension({ member: ["1001", "1002"] }), null);
+    assert.equal(pickTimeDimension({ band: ["band 1", "band 2"] }), null);
+  });
+
+  it("accepts bare years on an unconventional name", () => {
+    assert.equal(pickTimeDimension({ epoch: ["2019", "2020"] }), "epoch");
   });
 
   it("leaves a plain index dimension alone", () => {
@@ -236,6 +247,38 @@ describe("fetchZarrTimeAttributes", () => {
   });
 });
 
+it("does not follow redirects with an authenticated store's headers", async () => {
+  const inits: (RequestInit | undefined)[] = [];
+  const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+    inits.push(init);
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  await fetchZarrTimeAttributes("https://example.org/private.zarr", "time", {
+    headers: { "X-Api-Key": "k" },
+    fetchImpl,
+  });
+  assert.ok(inits.length > 0);
+  assert.ok(inits.every((init) => init?.redirect === "error"));
+});
+
+it("does not request metadata outside the store for a hostile dimension name", async () => {
+  const requested: string[] = [];
+  const fetchImpl = (async (url: unknown) => {
+    requested.push(String(url));
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  for (const dimension of ["../other.zarr/time", "%2E%2e/other.zarr/time", "..\\other.zarr"])
+    await fetchZarrTimeAttributes("https://example.org/a/private.zarr", dimension, {
+      headers: { "X-Api-Key": "k" },
+      fetchImpl,
+    });
+  assert.ok(requested.length > 0);
+  assert.deepEqual(
+    requested.filter((url) => !new URL(url).pathname.startsWith("/a/private.zarr/")),
+    [],
+  );
+});
+
 describe("resolveZarrTimeAxis", () => {
   it("decodes a CF-encoded numeric axis with the store's units", async () => {
     const { fetchImpl } = stubFetch({
@@ -330,15 +373,15 @@ describe("resolveZarrTimeAxis", () => {
 });
 
 describe("the @carbonplan/zarr-layer coordinate mirror", () => {
-  it("still exposes the loaded coordinates as `dimensionValues`", async () => {
-    // The renderer keeps every non-spatial coordinate it loaded on a
-    // `dimensionValues` instance property. It is declared `private`, so the Zarr
-    // temporal adapter reads it through a structural cast (see
-    // `readZarrDimensionValues` in components/zarr.ts) and TypeScript cannot
-    // catch a rename. If the property moves, Zarr layers silently stop offering
-    // a Time Slider binding — so pin the name against the real class here.
-    // Imported dynamically: the package publishes an `import`-only exports map,
-    // which the test loader cannot resolve from a static specifier.
+  it("still keeps its coordinate cache and store where readZarrDimensionValues looks", async () => {
+    // From 0.13, `@carbonplan/zarr-layer` stores loaded coordinates on its
+    // private `regionRenderer.dimensionValues` (only for dimensions queried by
+    // value), keeps its dimension table on `regionRenderer.dimIndices`, and
+    // exposes the opened zarrita store on `zarrStore.store`.
+    // `readZarrDimensionValues` in components/zarr.ts reads those through a
+    // structural cast and falls back to `readNativeZarrDimensions` when any
+    // non-spatial dimension is missing. TypeScript cannot catch a rename, so
+    // pin both the instance fields and the published bundle tokens here.
     const { ZarrLayer } = await import("@carbonplan/zarr-layer");
     const layer = new ZarrLayer({
       id: "drift-guard",
@@ -348,9 +391,27 @@ describe("the @carbonplan/zarr-layer coordinate mirror", () => {
       clim: [0, 1],
     });
     assert.ok(
-      "dimensionValues" in layer,
-      "@carbonplan/zarr-layer no longer exposes `dimensionValues`; update readZarrDimensionValues",
+      "regionRenderer" in layer,
+      "@carbonplan/zarr-layer moved its regionRenderer field; update readZarrDimensionValues",
     );
+    assert.ok(
+      "zarrStore" in layer,
+      "@carbonplan/zarr-layer moved its zarrStore field; update readZarrDimensionValues",
+    );
+    const bundle = readFileSync(
+      fileURLToPath(import.meta.resolve("@carbonplan/zarr-layer")),
+      "utf8",
+    );
+    for (const [token, what] of [
+      ["this.dimensionValues", "RegionRenderer no longer keeps `dimensionValues`"],
+      ["this.dimIndices", "RegionRenderer no longer keeps `dimIndices`"],
+      ["this.store =", "ZarrStore no longer keeps `store`"],
+    ]) {
+      assert.ok(
+        bundle.includes(token),
+        `@carbonplan/zarr-layer changed private layout (${what}); update readZarrDimensionValues`,
+      );
+    }
   });
 });
 
@@ -401,7 +462,7 @@ describe("readCoordinateTimeAttributes", () => {
   });
 });
 
-describe("resolveZarrSelectorDates", () => {
+describe("resolveZarrSelector", () => {
   // NOAA OISST monthly: `time` as days since 1800-01-01, one step per month.
   const days = [safeDays("2020-07-01"), safeDays("2020-08-01"), safeDays("2020-09-01")];
   const axis = {
@@ -413,23 +474,32 @@ describe("resolveZarrSelectorDates", () => {
   }
 
   it("turns a date on a CF time axis into its index (#3470)", () => {
-    const result = resolveZarrSelectorDates({ time: "2020-08-01" }, { time: days }, axis);
-    assert.deepEqual(result, { selector: { time: 1 }, unresolved: [] });
+    const result = resolveZarrSelector({ time: "2020-08-01" }, { time: days }, axis);
+    assert.deepEqual(result, {
+      selector: { time: { selected: 1, type: "index" } },
+      unresolved: [],
+    });
   });
 
   it("takes a date between steps to the nearest one", () => {
-    const result = resolveZarrSelectorDates({ time: "2020-08-20" }, { time: days }, axis);
-    assert.deepEqual(result.selector, { time: 2 });
+    const result = resolveZarrSelector({ time: "2020-08-20" }, { time: days }, axis);
+    assert.deepEqual(result.selector, { time: { selected: 2, type: "index" } });
+  });
+
+  it("reads a date given in the explicit value form", () => {
+    const selector = { time: { selected: "2020-08-01", type: "value" as const } };
+    const result = resolveZarrSelector(selector, { time: days }, axis);
+    assert.deepEqual(result.selector, { time: { selected: 1, type: "index" } });
   });
 
   it("reports a date far outside the axis rather than clamping it", () => {
-    const result = resolveZarrSelectorDates({ time: "1990-01-01" }, { time: days }, axis);
+    const result = resolveZarrSelector({ time: "1990-01-01" }, { time: days }, axis);
     assert.deepEqual(result, { selector: null, unresolved: ["time"] });
   });
 
   it("leaves indices and natively matching labels alone", () => {
-    const result = resolveZarrSelectorDates(
-      { time: 1, band: "prec" },
+    const result = resolveZarrSelector(
+      { time: { selected: 1, type: "index" }, band: "prec" },
       { time: days, band: ["prec", "tavg"] },
       axis,
     );
@@ -437,12 +507,60 @@ describe("resolveZarrSelectorDates", () => {
   });
 
   it("reports a label that names no coordinate on a non-time axis", () => {
-    const result = resolveZarrSelectorDates(
+    const result = resolveZarrSelector(
       { band: "precip" },
       { time: days, band: ["prec", "tavg"] },
       axis,
     );
     assert.deepEqual(result, { selector: null, unresolved: ["band"] });
+  });
+
+  it("reports unknown dimension keys when selectableDimensions is provided", () => {
+    const result = resolveZarrSelector({ month: 1 }, { time: days }, axis, new Set(["time"]));
+    assert.deepEqual(result, { selector: null, unresolved: ["month"] });
+  });
+
+  it("rewrites an unmatched in-range bare number to an explicit index (#4108)", () => {
+    const result = resolveZarrSelector({ time: 2 }, { time: days }, axis);
+    assert.deepEqual(result, {
+      selector: { time: { selected: 2, type: "index" } },
+      unresolved: [],
+    });
+  });
+
+  it("keeps a bare number that matches a coordinate value (value first, then index)", () => {
+    const months = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const result = resolveZarrSelector(
+      { band: 0, month: 6 },
+      { band: ["prec", "tavg"], month: months },
+      null,
+    );
+    assert.deepEqual(result, {
+      selector: { band: { selected: 0, type: "index" }, month: 6 },
+      unresolved: [],
+    });
+  });
+
+  it("reports bare numbers that match neither a coordinate nor an in-range index", () => {
+    const coords = [10, 20, 30];
+    for (const bad of [-1, 3, 99, 1.5, Number.NaN]) {
+      const result = resolveZarrSelector({ month: bad }, { month: coords }, null);
+      assert.deepEqual(result, { selector: null, unresolved: ["month"] });
+    }
+  });
+
+  it("never falls back to an index for explicit value mode", () => {
+    const result = resolveZarrSelector(
+      { time: { selected: 1, type: "value" } },
+      { time: days },
+      axis,
+    );
+    assert.deepEqual(result, { selector: null, unresolved: ["time"] });
+  });
+
+  it("leaves a bare number alone when no coordinates are loaded for that dimension", () => {
+    const result = resolveZarrSelector({ time: 0 }, {}, null);
+    assert.deepEqual(result, { selector: null, unresolved: [] });
   });
 });
 

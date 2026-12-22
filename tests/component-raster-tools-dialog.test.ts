@@ -158,6 +158,85 @@ describe("Raster tools browser inputs", () => {
       useAppStore.getState().resetAppCapabilities();
     }
   });
+  it("sends the spectral index's reflectance scale and offset to the sidecar", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    useAppStore.getState().resetAppCapabilities();
+    useAppStore.setState({ processingHistory: [] });
+    const requests: { tool_id: string; parameters: Record<string, unknown> }[] = [];
+    setSidecarFetch(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/raster/status"))
+        return Response.json({ available: true, message: "Runtime available" });
+      if (url.endsWith("/raster/run")) {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          id: "raster-spectral-job",
+          tool_id: "spectral-index",
+          status: "succeeded",
+          messages: [],
+          outputs: {},
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+        });
+      }
+      throw new Error(`Unexpected sidecar request ${url}`);
+    });
+    try {
+      useAppStore.getState().setRasterToolOpen("spectral-index");
+      render(createElement(RasterToolsDialog, { mapControllerRef: { current: null } }));
+      await waitFor(() =>
+        assert.equal(
+          (screen.getByRole("button", { name: "Run" }) as HTMLButtonElement).disabled,
+          false,
+        ),
+      );
+      const offset = document.getElementById("offset") as HTMLInputElement;
+      assert.equal(offset.value, "0");
+      fireEvent.change(document.getElementById("raster-input") as HTMLInputElement, {
+        target: { value: "/tmp/s2.tif" },
+      });
+      fireEvent.change(document.getElementById("raster-output") as HTMLInputElement, {
+        target: { value: "/tmp/ndvi.tif" },
+      });
+      // Raw Sentinel-2 at processing baseline 04.00 or later.
+      fireEvent.change(document.getElementById("scale") as HTMLInputElement, {
+        target: { value: "0.0001" },
+      });
+      fireEvent.change(offset, { target: { value: "-0.1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Run" }));
+      await waitFor(() => assert.equal(requests.length, 1));
+      assert.equal(requests[0].tool_id, "spectral-index");
+      assert.equal(requests[0].parameters.offset, -0.1);
+      assert.equal(
+        requests[0].parameters.expression,
+        "((0.0001 * A4 - 0.1) - (0.0001 * A3 - 0.1)) / ((0.0001 * A4 - 0.1) + (0.0001 * A3 - 0.1))",
+      );
+      // The conversion masks zero fill on the sidecar as it does in the browser.
+      assert.equal(requests[0].parameters.mask_zero_fill, true);
+      // History keeps the form values, not the compiled expression, so Edit &
+      // re-run restores the offset.
+      await waitFor(() =>
+        assert.equal(useAppStore.getState().processingHistory[0]?.status, "success"),
+      );
+      const recorded = useAppStore.getState().processingHistory[0].parameters;
+      assert.equal(recorded.offset, -0.1);
+      assert.equal(recorded.expression, undefined);
+      // Back at scale 1 and offset 0, the request carries no mask, as before.
+      fireEvent.change(document.getElementById("scale") as HTMLInputElement, {
+        target: { value: "1" },
+      });
+      fireEvent.change(offset, { target: { value: "0" } });
+      fireEvent.click(screen.getByRole("button", { name: "Run" }));
+      await waitFor(() => assert.equal(requests.length, 2));
+      assert.equal(requests[1].parameters.expression, "(A4 - A3) / (A4 + A3)");
+      assert.equal("mask_zero_fill" in requests[1].parameters, false);
+    } finally {
+      cleanup();
+      setSidecarFetch(null);
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+      useAppStore.getState().resetAppCapabilities();
+    }
+  });
   it("keeps sidecar execution disabled when switching from SAR to a classic tool without permission", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     useAppStore.getState().revokeAppPrivilege("processing:sidecar");
@@ -217,5 +296,118 @@ describe("Raster tools browser inputs", () => {
       null,
     );
     assert.equal((screen.getByRole("button", { name: "Run" }) as HTMLButtonElement).disabled, true);
+  });
+
+  it("runs the compute on a worker with progress and a Cancel button", async () => {
+    // A worker the test drives: it records the posted run and answers only
+    // when told to, so the dialog's in-flight state can be inspected.
+    const workers: ControlledWorker[] = [];
+    class ControlledWorker {
+      listeners = new Map<string, (event: { data: unknown }) => void>();
+      posted: unknown[] = [];
+      terminated = false;
+      constructor() {
+        workers.push(this);
+      }
+      addEventListener(type: string, listener: (event: { data: unknown }) => void) {
+        this.listeners.set(type, listener);
+      }
+      removeEventListener() {}
+      postMessage(message: unknown) {
+        this.posted.push(message);
+      }
+      terminate() {
+        this.terminated = true;
+      }
+      emit(data: unknown) {
+        this.listeners.get("message")?.({ data });
+      }
+    }
+    const originalWorker = globalThis.Worker;
+    globalThis.Worker = ControlledWorker as unknown as typeof Worker;
+    const footprint = new TextEncoder().encode(
+      JSON.stringify({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { height: 20 },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [0.0001, 0],
+                  [0.0001, 0.0001],
+                  [0, 0.0001],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      }),
+    );
+    mock.method(HTMLInputElement.prototype, "click", function (this: HTMLInputElement) {
+      Object.defineProperty(this, "files", {
+        configurable: true,
+        value: [
+          {
+            name: "buildings.geojson",
+            size: footprint.byteLength,
+            arrayBuffer: async () => footprint.slice().buffer,
+          },
+        ],
+      });
+      this.dispatchEvent(new Event("change"));
+    });
+    try {
+      useAppStore.getState().setRasterToolOpen("building-shadows");
+      render(createElement(RasterToolsDialog, { mapControllerRef: { current: null } }));
+      fireEvent.click(screen.getByTitle(i18n.t("processing.filePicker.chooseInputFile")));
+      await waitFor(() =>
+        assert.equal(
+          (document.getElementById("raster-input") as HTMLInputElement).value,
+          "buildings.geojson",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Run" }));
+      await waitFor(() => assert.equal(workers.length, 1));
+      // The run is posted once the worker reports its module loaded.
+      await act(async () => workers[0].emit({ type: "ready" }));
+      assert.equal((workers[0].posted[0] as { toolId: string }).toolId, "building-shadows");
+      assert.ok(await screen.findByText(i18n.t("toolbar.rasterTool.computingInBackground")));
+
+      await act(async () =>
+        workers[0].emit({
+          type: "progress",
+          progress: { stage: "sun-positions", done: 3, total: 12 },
+        }),
+      );
+      assert.ok(
+        screen.getByText(i18n.t("toolbar.rasterTool.progressSunPositions", { done: 3, total: 12 })),
+      );
+      const bar = screen.getByRole("progressbar");
+      assert.equal(bar.getAttribute("aria-valuenow"), "25");
+      assert.equal(
+        bar.getAttribute("aria-label"),
+        i18n.t("toolbar.rasterTool.progressSunPositions", { done: 3, total: 12 }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("common.cancel") }));
+      assert.ok(await screen.findByText(i18n.t("toolbar.rasterTool.cancelled")));
+      assert.equal(workers[0].terminated, true);
+      assert.equal(screen.queryByRole("progressbar"), null);
+      assert.equal(screen.queryByRole("button", { name: i18n.t("common.cancel") }), null);
+      assert.equal(
+        (screen.getByRole("button", { name: "Run" }) as HTMLButtonElement).disabled,
+        false,
+      );
+    } finally {
+      cleanup();
+      mock.restoreAll();
+      if (originalWorker === undefined) delete (globalThis as { Worker?: typeof Worker }).Worker;
+      else globalThis.Worker = originalWorker;
+    }
   });
 });

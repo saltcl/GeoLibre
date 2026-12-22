@@ -2,20 +2,33 @@ import bbox from "@turf/bbox";
 import centroid from "@turf/centroid";
 import { featureCollection, polygon as turfPolygon } from "@turf/helpers";
 import type { Feature, FeatureCollection, Geometry, MultiPolygon, Polygon } from "geojson";
-import type { GeoLibreLayer } from "@geolibre/core";
 import {
-  centralAngle,
   geodesicDistance,
   geodesicRadiusBounds,
   isLonLat,
   latLonBoxArea,
   withinGeodesicDistance,
 } from "@geolibre/core/geodesic";
+import { UnitSphereKdTree, chordSqToCentralAngle } from "./spatial-index";
 import {
+  computeGeoArrowBBox,
   getActiveEllipsoid,
   getActiveMeanRadiusMeters,
   horizontalBbox,
+  type GeoLibreLayer,
 } from "@geolibre/core/worker-safe";
+import {
+  createGeoArrowNumericReader,
+  geoArrowFeatureCoord,
+  geoArrowHasDefinedProperty,
+  geoArrowHasOwnProperty,
+  geoArrowSubsetBBox,
+  materializeSourceFeature,
+  materializeSourceFeatures,
+  readGeoArrowNumericColumn,
+  resolveLayerVectorSource,
+  type LayerVectorSource,
+} from "./geoarrow-input";
 import type {
   FieldDirection,
   FieldNormalization,
@@ -201,39 +214,123 @@ function featureCoords(features: Feature[]): ([number, number] | null)[] {
 
 /**
  * The subset of features that have both a locatable position and a finite
- * numeric value for `field`, plus the aligned coordinate and value arrays.
+ * numeric value for `field`, plus the aligned feature indices, coordinates,
+ * and value arrays.
  */
 interface NumericSample {
-  features: Feature[];
+  indices: number[];
   coords: [number, number][];
   values: number[];
 }
 
-function collectNumericSample(features: Feature[], field: string): NumericSample {
+function sampleNumericValue(raw: unknown): number | null {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === "boolean" ||
+    (typeof raw === "string" && raw.trim() === "")
+  ) {
+    return null;
+  }
+  const value = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function weightNumericValue(raw: unknown): number | null {
+  const value = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function nonNegativeWeightValue(raw: unknown): number | null {
+  const value = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function collectNumericSampleFromSource(
+  source: LayerVectorSource,
+  field: string,
+  parser: (raw: unknown) => number | null = sampleNumericValue,
+): NumericSample {
+  const out: NumericSample = { indices: [], coords: [], values: [] };
+  if (source.geoarrow) {
+    const batch = source.geoarrow;
+    const readVal = createGeoArrowNumericReader(batch, field, parser);
+    for (let index = 0; index < batch.featureCount; index++) {
+      const value = readVal(index);
+      if (value === null) continue;
+      const position = geoArrowFeatureCoord(batch, index);
+      if (!position) continue;
+      out.indices.push(index);
+      out.coords.push(position);
+      out.values.push(value);
+    }
+    return out;
+  }
+  const features = source.geojson!.features;
   const coords = featureCoords(features);
-  const out: NumericSample = { features: [], coords: [], values: [] };
-  features.forEach((feature, index) => {
+  for (let index = 0; index < features.length; index++) {
     const position = coords[index];
-    if (!position) return;
-    const raw = feature.properties?.[field];
-    const value = typeof raw === "number" ? raw : Number(raw);
-    if (!Number.isFinite(value)) return;
-    out.features.push(feature);
+    if (!position) continue;
+    const value = parser(features[index].properties?.[field]);
+    if (value === null) continue;
+    out.indices.push(index);
     out.coords.push(position);
     out.values.push(value);
-  });
+  }
   return out;
+}
+
+/**
+ * Compute a padded squared 3D chord bound on the unit sphere for a maximum
+ * central angle. Padding linear chord length rather than squared chord avoids
+ * inflating short (centimeter-scale) searches while still absorbing trig and
+ * ellipsoid rounding errors across all scales.
+ */
+function paddedSearchChordSq(maxAngleRad: number): number {
+  if (maxAngleRad >= Math.PI) return 4.0001;
+  const angle = Math.max(0, maxAngleRad);
+  const chord = 2 * Math.sin(angle * 0.5);
+  const padded = chord * (1 + 1e-9) + 1e-13;
+  // Allow floating-point headroom above 4 so near-antipodal unit-sphere
+  // embeddings (whose squared chord can round slightly past 4) reach exact checks.
+  return Math.min(4.0001, padded * padded);
+}
+
+/**
+ * Prepare normalized coordinates in `[-180, 180] x [-90, 90]` for unit-sphere
+ * KD-tree indexing while keeping original coordinates for exact geodesic checks.
+ *
+ * Returns `null` when any coordinate has an extreme unwrapped longitude
+ * (`|lon| > 3600`) or out-of-range latitude (`|lat| > 90`) where floating-point
+ * reduction could lose sub-degree precision relative to `paddedSearchChordSq`,
+ * signaling callers to fall back to the exact direct scan.
+ */
+function prepareIndexCoords(coords: readonly [number, number][]): [number, number][] | null {
+  let needsNormalization = false;
+  for (let i = 0; i < coords.length; i += 1) {
+    const [lon, lat] = coords[i];
+    if (Math.abs(lon) > 3600 || Math.abs(lat) > 90) return null;
+    if (lon < -180 || lon > 180) needsNormalization = true;
+  }
+  if (!needsNormalization) return coords as [number, number][];
+  const normalized: [number, number][] = new Array(coords.length);
+  for (let i = 0; i < coords.length; i += 1) {
+    const [lon, lat] = coords[i];
+    const wrapped = lon < -180 || lon > 180 ? lon - Math.round(lon / 360) * 360 : lon;
+    normalized[i] = [wrapped, lat];
+  }
+  return normalized;
 }
 
 /**
  * Neighbor index lists for a set of points (excludes self), by geodesic
  * distance on the active body's ellipsoid.
  *
- * The geodesic costs about twenty haversines, so each pair is first bounded
- * from its central angle ({@link geodesicRadiusBounds}) and the geodesic is
- * computed only where the bounds cannot decide. The result is the same as
- * measuring every pair. The positions must pass `isLonLat`, as those from
- * `featureCoords` do, so that every distance and bound is finite.
+ * Uses a 3D unit-sphere KD-tree ({@link UnitSphereKdTree}) combined with
+ * central-angle ellipsoid bounds ({@link geodesicRadiusBounds}) to prune
+ * distant pairs before measuring exact ellipsoidal distances, preserving
+ * deterministic index-order tie-breaking. The positions must pass `isLonLat`,
+ * as those from `featureCoords` do, so every distance and bound is finite.
  */
 export function buildNeighbors(
   coords: [number, number][],
@@ -246,74 +343,122 @@ export function buildNeighbors(
   const bounds = geodesicRadiusBounds(ellipsoid);
   const { min, max } = bounds;
   const thresholdM = thresholdKm * 1000;
-  const angles = new Float64Array(n);
-  // The k smallest upper bounds of a row, kept sorted; one buffer for all rows.
-  const kk = Math.max(0, Math.min(k, n - 1));
-  const smallest = new Float64Array(kk);
-  const neighbors: number[][] = [];
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) angles[j] = j === i ? 0 : centralAngle(coords[i], coords[j]);
+  const kk = Math.max(0, Math.min(Math.trunc(k), n - 1));
+  if (type === "knn" && kk === 0) {
+    return Array.from({ length: n }, () => []);
+  }
+  if (n <= 1) {
+    return Array.from({ length: n }, () => []);
+  }
+  const indexCoords = prepareIndexCoords(coords);
+  if (!indexCoords) {
+    const direct: number[][] = [];
     if (type === "distance") {
+      for (let i = 0; i < n; i += 1) {
+        const within: number[] = [];
+        for (let j = 0; j < n; j += 1) {
+          if (i === j) continue;
+          if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds)) {
+            within.push(j);
+          }
+        }
+        direct.push(within);
+      }
+      return direct;
+    }
+    for (let i = 0; i < n; i += 1) {
+      const candidates: { j: number; d: number }[] = [];
+      for (let j = 0; j < n; j += 1) {
+        if (i === j) continue;
+        candidates.push({ j, d: geodesicDistance(coords[i], coords[j], ellipsoid) });
+      }
+      candidates.sort((a, b) => a.d - b.d || a.j - b.j);
+      direct.push(candidates.slice(0, kk).map((e) => e.j));
+    }
+    return direct;
+  }
+  const tree = new UnitSphereKdTree(indexCoords);
+  const neighbors: number[][] = [];
+
+  if (type === "distance") {
+    const maxAngle = thresholdM <= 0 ? 0 : thresholdM / min;
+    const maxChordSq = paddedSearchChordSq(maxAngle);
+    for (let i = 0; i < n; i++) {
+      const candidateIndices = tree.withinChordSq(i, maxChordSq, i);
+      candidateIndices.sort((a, b) => a - b);
       const within: number[] = [];
-      for (let j = 0; j < n; j++) {
-        if (j === i) continue;
-        if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds, angles[j]))
+      for (const j of candidateIndices) {
+        if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds)) {
           within.push(j);
+        }
       }
       neighbors.push(within);
-      continue;
     }
-    // The k nearest are all within the k-th smallest upper bound, so only the
-    // points whose lower bound reaches it need their geodesic distance.
-    // An insertion into the k smallest is O(k), so a row costs O(n k), not a
-    // full sort of its n - 1 bounds.
-    let count = 0;
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      const upper = angles[j] * max;
-      if (count === kk && upper >= smallest[kk - 1]) continue;
-      let at = count < kk ? count++ : kk - 1;
-      while (at > 0 && smallest[at - 1] > upper) {
-        smallest[at] = smallest[at - 1];
-        at--;
-      }
-      smallest[at] = upper;
-    }
-    const cutoff = smallest[kk - 1];
+    return neighbors;
+  }
+
+  for (let i = 0; i < n; i++) {
+    // The k-th smallest central angle gives an exact upper bound `cutoff` on
+    // the k-th smallest ellipsoidal distance. Every point that can belong to
+    // (or tie with) the true geodesic k-NN must have central angle <= cutoff / min.
+    const kthChordSq = tree.kthNearestChordSq(i, kk, i);
+    const kthAngle = chordSqToCentralAngle(kthChordSq);
+    const cutoff = kthAngle * max;
+    const maxAngle = cutoff / min;
+    const searchChordSq = paddedSearchChordSq(maxAngle);
+    const candidateIndices = tree.withinChordSq(i, searchChordSq, i);
     const candidates: { j: number; d: number }[] = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i || angles[j] * min > cutoff) continue;
-      candidates.push({ j, d: geodesicDistance(coords[i], coords[j], ellipsoid) });
+    for (const j of candidateIndices) {
+      candidates.push({
+        j,
+        d: geodesicDistance(coords[i], coords[j], ellipsoid),
+      });
     }
-    // Stable sort, so ties keep index order as when every pair is measured.
-    candidates.sort((a, b) => a.d - b.d);
-    neighbors.push(candidates.slice(0, k).map((e) => e.j));
+    // Sort by exact ellipsoidal distance with deterministic index-order tie-breaking.
+    candidates.sort((a, b) => a.d - b.d || a.j - b.j);
+    neighbors.push(candidates.slice(0, kk).map((e) => e.j));
   }
   return neighbors;
 }
 
 /**
  * Mean geodesic distance in metres from each point to its nearest neighbor,
- * with the same central-angle bounds as {@link buildNeighbors}: a point is
- * measured only if its lower bound can beat the nearest upper bound and the
- * nearest distance found so far.
+ * accelerated by a 3D unit-sphere KD-tree with exact ellipsoidal verification.
  */
 export function meanNearestNeighborDistance(coords: [number, number][]): number {
   const n = coords.length;
+  if (n === 0) return NaN;
+  if (n === 1) return Infinity;
   const ellipsoid = getActiveEllipsoid();
+  const indexCoords = prepareIndexCoords(coords);
+  if (!indexCoords) {
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) {
+      let nearest = Infinity;
+      for (let j = 0; j < n; j += 1) {
+        if (i === j) continue;
+        const d = geodesicDistance(coords[i], coords[j], ellipsoid);
+        if (d < nearest) nearest = d;
+      }
+      sum += nearest;
+    }
+    return sum / n;
+  }
   const { min, max } = geodesicRadiusBounds(ellipsoid);
-  const angles = new Float64Array(n);
+  const tree = new UnitSphereKdTree(indexCoords);
   let sum = 0;
   for (let i = 0; i < n; i++) {
-    let bestUpper = Infinity;
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      angles[j] = centralAngle(coords[i], coords[j]);
-      if (angles[j] * max < bestUpper) bestUpper = angles[j] * max;
+    const nearestChordSq = tree.kthNearestChordSq(i, 1, i);
+    if (!Number.isFinite(nearestChordSq)) {
+      sum += Infinity;
+      continue;
     }
+    const bestUpper = chordSqToCentralAngle(nearestChordSq) * max;
+    const maxAngle = bestUpper / min;
+    const searchChordSq = paddedSearchChordSq(maxAngle);
+    const candidateIndices = tree.withinChordSq(i, searchChordSq, i);
     let nearest = Infinity;
-    for (let j = 0; j < n; j++) {
-      if (j === i || angles[j] * min > Math.min(bestUpper, nearest)) continue;
+    for (const j of candidateIndices) {
       const d = geodesicDistance(coords[i], coords[j], ellipsoid);
       if (d < nearest) nearest = d;
     }
@@ -329,13 +474,6 @@ function shuffle<T>(arr: T[]): T[] {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
-}
-
-function clone(features: Feature[]): Feature[] {
-  return features.map((feature) => ({
-    ...feature,
-    properties: { ...(feature.properties ?? {}) },
-  }));
 }
 
 // -- shared parameter fragments ----------------------------------------------
@@ -425,11 +563,12 @@ export const globalMoransITool: ProcessingAlgorithm = {
   run: (ctx) => {
     const layer = getLayer(ctx);
     const field = ctx.parameters.field as string;
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
-    const sample = collectNumericSample(layer.geojson.features, field);
+    const sample = collectNumericSampleFromSource(source, field);
     const n = sample.values.length;
     if (n < 3) {
       ctx.log(`Error: need at least 3 features with a numeric "${field}".`);
@@ -533,11 +672,12 @@ export const localMoransITool: ProcessingAlgorithm = {
   run: (ctx) => {
     const layer = getLayer(ctx);
     const field = ctx.parameters.field as string;
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
-    const sample = collectNumericSample(layer.geojson.features, field);
+    const sample = collectNumericSampleFromSource(source, field);
     const n = sample.values.length;
     if (n < 3) {
       ctx.log(`Error: need at least 3 features with a numeric "${field}".`);
@@ -560,7 +700,7 @@ export const localMoransITool: ProcessingAlgorithm = {
       return;
     }
 
-    const out = clone(sample.features);
+    const out = materializeSourceFeatures(source, sample.indices);
     let significant = 0;
     // Index pool reused for conditional permutation (sample neighbors from the
     // other n-1 values, holding z_i fixed).
@@ -649,11 +789,12 @@ export const getisOrdTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const layer = getLayer(ctx);
     const field = ctx.parameters.field as string;
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
-    const sample = collectNumericSample(layer.geojson.features, field);
+    const sample = collectNumericSampleFromSource(source, field);
     const n = sample.values.length;
     if (n < 3) {
       ctx.log(`Error: need at least 3 features with a numeric "${field}".`);
@@ -677,7 +818,7 @@ export const getisOrdTool: ProcessingAlgorithm = {
       return;
     }
 
-    const out = clone(sample.features);
+    const out = materializeSourceFeatures(source, sample.indices);
     const counts = { hot: 0, cold: 0 };
     for (let i = 0; i < n; i++) {
       // Gi* includes the focal feature itself (binary weights).
@@ -732,13 +873,30 @@ export const averageNearestNeighborTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
-    const positions = featureCoords(layer.geojson.features);
-    const located = layer.geojson.features.filter((_, i) => positions[i] !== null);
-    const coords = positions.filter((c): c is [number, number] => c !== null);
+    const locatedIndices: number[] = [];
+    const coords: [number, number][] = [];
+    if (source.geoarrow) {
+      const batch = source.geoarrow;
+      for (let i = 0; i < batch.featureCount; i++) {
+        const position = geoArrowFeatureCoord(batch, i);
+        if (!position) continue;
+        locatedIndices.push(i);
+        coords.push(position);
+      }
+    } else {
+      const positions = featureCoords(source.geojson!.features);
+      for (let i = 0; i < positions.length; i++) {
+        const position = positions[i];
+        if (!position) continue;
+        locatedIndices.push(i);
+        coords.push(position);
+      }
+    }
     const n = coords.length;
     if (n < 2) {
       ctx.log("Error: need at least 2 points.");
@@ -754,7 +912,11 @@ export const averageNearestNeighborTool: ProcessingAlgorithm = {
 
     // Study area = bounding-box area (m²) of the input extent, over the features
     // measured above, so one left out by `featureCoords` cannot stretch it.
-    const extentBox = horizontalBbox(bbox(featureCollection(located)));
+    const extentBox = source.geoarrow
+      ? geoArrowSubsetBBox(source.geoarrow, locatedIndices)
+      : horizontalBbox(
+          bbox(featureCollection(locatedIndices.map((i) => source.geojson!.features[i]))),
+        );
     if (!extentBox) {
       ctx.log("Error: the layer has no usable extent.");
       return;
@@ -832,7 +994,8 @@ export const kernelDensityTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
@@ -844,22 +1007,41 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       return;
     }
 
-    const allCoords = featureCoords(layer.geojson.features);
     const points: { lon: number; lat: number; weight: number }[] = [];
-    layer.geojson.features.forEach((feature, index) => {
-      const position = allCoords[index];
-      if (!position) return;
-      let weight = 1;
-      if (weightField) {
-        const raw = feature.properties?.[weightField];
-        const value = typeof raw === "number" ? raw : Number(raw);
-        // Skip non-finite and negative weights: a negative kernel contribution
-        // would cancel density and could silently zero out a cell.
-        if (!Number.isFinite(value) || value < 0) return;
-        weight = value;
+    if (source.geoarrow) {
+      const batch = source.geoarrow;
+      const readWeight = weightField
+        ? createGeoArrowNumericReader(batch, weightField, nonNegativeWeightValue)
+        : null;
+      for (let index = 0; index < batch.featureCount; index++) {
+        const position = geoArrowFeatureCoord(batch, index);
+        if (!position) continue;
+        let weight = 1;
+        if (readWeight) {
+          const value = readWeight(index);
+          if (value === null) continue;
+          weight = value;
+        }
+        points.push({ lon: position[0], lat: position[1], weight });
       }
-      points.push({ lon: position[0], lat: position[1], weight });
-    });
+    } else {
+      const features = source.geojson!.features;
+      const allCoords = featureCoords(features);
+      features.forEach((feature, index) => {
+        const position = allCoords[index];
+        if (!position) return;
+        let weight = 1;
+        if (weightField) {
+          const raw = feature.properties?.[weightField];
+          const value = typeof raw === "number" ? raw : Number(raw);
+          // Skip non-finite and negative weights: a negative kernel contribution
+          // would cancel density and could silently zero out a cell.
+          if (!Number.isFinite(value) || value < 0) return;
+          weight = value;
+        }
+        points.push({ lon: position[0], lat: position[1], weight });
+      });
+    }
     if (points.length > MAX_WEIGHTS_FEATURES) {
       ctx.log(
         `Error: ${points.length} points exceeds the ${MAX_WEIGHTS_FEATURES}-point limit. The grid loop is O(cells × points); reduce the input size.`,
@@ -873,7 +1055,9 @@ export const kernelDensityTool: ProcessingAlgorithm = {
 
     // Build a grid over the point extent, padded by one bandwidth so the
     // kernel tails near the edges are represented.
-    const extentBox = horizontalBbox(bbox(layer.geojson));
+    const extentBox = source.geoarrow
+      ? computeGeoArrowBBox(source.geoarrow)
+      : horizontalBbox(bbox(source.geojson!));
     if (!extentBox) {
       ctx.log("Error: the layer has no usable extent.");
       return;
@@ -894,7 +1078,9 @@ export const kernelDensityTool: ProcessingAlgorithm = {
     const rows = Math.max(1, Math.ceil((maxLat - minLat) / cellLat));
     if (cols * rows > MAX_KDE_CELLS) {
       ctx.log(
-        `Error: ${cols}×${rows} = ${cols * rows} cells exceeds the ${MAX_KDE_CELLS}-cell limit. Increase the cell size or reduce the bandwidth.`,
+        `Error: ${cols}×${rows} = ${
+          cols * rows
+        } cells exceeds the ${MAX_KDE_CELLS}-cell limit. Increase the cell size or reduce the bandwidth.`,
       );
       return;
     }
@@ -1246,7 +1432,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
@@ -1273,7 +1460,6 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
     const alpha = CONFIDENCE_ALPHA[confidence] ?? 0.05;
 
     // Collect timed points with a location, timestamp, and (optional) weight.
-    const allCoords = featureCoords(layer.geojson.features);
     interface TimedEvent {
       lon: number;
       lat: number;
@@ -1282,30 +1468,60 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
     }
     const events: TimedEvent[] = [];
     let skipped = 0;
-    layer.geojson.features.forEach((feature, index) => {
-      const position = allCoords[index];
-      const time = parseTimestamp(feature.properties?.[timeField]);
-      if (!position || time === null) {
-        skipped++;
-        return;
+    if (source.geoarrow) {
+      const batch = source.geoarrow;
+      const readTime = createGeoArrowNumericReader(batch, timeField, parseTimestamp);
+      const readWeight = weightField
+        ? createGeoArrowNumericReader(batch, weightField, weightNumericValue)
+        : null;
+      for (let index = 0; index < batch.featureCount; index++) {
+        const position = geoArrowFeatureCoord(batch, index);
+        const time = readTime(index);
+        if (!position || time === null) {
+          skipped++;
+          continue;
+        }
+        let weight = 1;
+        if (readWeight) {
+          const value = readWeight(index);
+          if (value === null) {
+            skipped++;
+            continue;
+          }
+          weight = value;
+        }
+        events.push({ lon: position[0], lat: position[1], time, weight });
       }
-      let weight = 1;
-      if (weightField) {
-        const raw = feature.properties?.[weightField];
-        const value = typeof raw === "number" ? raw : Number(raw);
-        // Count a bad weight as skipped so the end-of-run tally is accurate
-        // (a feature dropped for a missing/non-numeric weight is still dropped).
-        if (!Number.isFinite(value)) {
+    } else {
+      const features = source.geojson!.features;
+      const allCoords = featureCoords(features);
+      features.forEach((feature, index) => {
+        const position = allCoords[index];
+        const time = parseTimestamp(feature.properties?.[timeField]);
+        if (!position || time === null) {
           skipped++;
           return;
         }
-        weight = value;
-      }
-      events.push({ lon: position[0], lat: position[1], time, weight });
-    });
+        let weight = 1;
+        if (weightField) {
+          const raw = feature.properties?.[weightField];
+          const value = typeof raw === "number" ? raw : Number(raw);
+          // Count a bad weight as skipped so the end-of-run tally is accurate
+          // (a feature dropped for a missing/non-numeric weight is still dropped).
+          if (!Number.isFinite(value)) {
+            skipped++;
+            return;
+          }
+          weight = value;
+        }
+        events.push({ lon: position[0], lat: position[1], time, weight });
+      });
+    }
     if (events.length > MAX_STCUBE_POINTS) {
       ctx.log(
-        `Error: ${events.length} timed points exceeds the ${MAX_STCUBE_POINTS.toLocaleString()}-point limit; filter or split the layer first.`,
+        `Error: ${
+          events.length
+        } timed points exceeds the ${MAX_STCUBE_POINTS.toLocaleString()}-point limit; filter or split the layer first.`,
       );
       return;
     }
@@ -1371,14 +1587,18 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
     const nCells = cols * rows;
     if (nCells * timeSteps > MAX_STCUBE_BINS) {
       ctx.log(
-        `Error: ${cols}×${rows} cells × ${timeSteps} time steps = ${(nCells * timeSteps).toLocaleString()} bins exceeds the ${MAX_STCUBE_BINS.toLocaleString()}-bin limit. Increase the cell size or the time-step interval.`,
+        `Error: ${cols}×${rows} cells × ${timeSteps} time steps = ${(
+          nCells * timeSteps
+        ).toLocaleString()} bins exceeds the ${MAX_STCUBE_BINS.toLocaleString()}-bin limit. Increase the cell size or the time-step interval.`,
       );
       return;
     }
 
     if (mergedTrailing) {
       ctx.log(
-        `Merged a partial final time step (${Math.round(trailingFraction * 100)}% of a step) into the previous one so a short tail is not analyzed as a full step.`,
+        `Merged a partial final time step (${Math.round(
+          trailingFraction * 100,
+        )}% of a step) into the previous one so a short tail is not analyzed as a full step.`,
       );
     }
 
@@ -1876,7 +2096,8 @@ export const compositeScoreTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
@@ -1908,14 +2129,18 @@ export const compositeScoreTool: ProcessingAlgorithm = {
     const scoreField = ((ctx.parameters.scoreField as string) || "score").trim() || "score";
     const keepComponents = Boolean(ctx.parameters.keepComponents);
 
-    const features = layer.geojson.features;
+    const featureCount = source.featureCount;
     // The user names the score field, so unlike the fixed names the other tools
     // write it can collide with a column the layer already carries. The output
     // is a copy either way, but overwriting a column silently is the trap.
     const overwritten = [
       scoreField,
       ...(keepComponents ? fields.map((entry) => `${scoreField}_${entry.field}`) : []),
-    ].filter((name) => features.some((feature) => feature.properties?.[name] !== undefined));
+    ].filter((name) =>
+      source.geoarrow
+        ? geoArrowHasDefinedProperty(source.geoarrow, name)
+        : source.geojson!.features.some((feature) => feature.properties?.[name] !== undefined),
+    );
     if (overwritten.length) {
       ctx.log(
         `Note: "${overwritten.join('", "')}" already exists on this layer; ` +
@@ -1924,7 +2149,9 @@ export const compositeScoreTool: ProcessingAlgorithm = {
     }
     const columns = new Map<string, (number | null)[]>();
     for (const entry of fields) {
-      const column = fieldColumn(features, entry.field);
+      const column = source.geoarrow
+        ? readGeoArrowNumericColumn(source.geoarrow, entry.field, numericFieldValue)
+        : fieldColumn(source.geojson!.features, entry.field);
       if (!column.some((value) => value !== null)) {
         ctx.log(`Error: "${entry.field}" has no numeric values on this layer.`);
         return;
@@ -1940,9 +2167,10 @@ export const compositeScoreTool: ProcessingAlgorithm = {
     });
 
     const out: Feature[] = [];
-    clone(features).forEach((feature, index) => {
+    for (let index = 0; index < featureCount; index++) {
       const score = scores[index];
-      if (score === null) return;
+      if (score === null) continue;
+      const feature = materializeSourceFeature(source, index);
       const props = feature.properties as Record<string, unknown>;
       props[scoreField] = score;
       if (keepComponents) {
@@ -1951,7 +2179,7 @@ export const compositeScoreTool: ProcessingAlgorithm = {
         }
       }
       out.push(feature);
-    });
+    }
 
     if (!out.length) {
       ctx.log("Error: no feature had enough values to score.");
@@ -1978,7 +2206,7 @@ export const compositeScoreTool: ProcessingAlgorithm = {
     const decimals = scoreDecimals(scale);
     ctx.log(`Weights: ${weightSummary}.`);
     ctx.log(
-      `Scored ${out.length} of ${features.length} features — ` +
+      `Scored ${out.length} of ${featureCount} features — ` +
         `min ${min}, mean ${roundTo(sum / out.length, decimals)}, max ${max}.`,
     );
     if (unscored > 0) {
@@ -2034,14 +2262,47 @@ interface RegressionSample {
 }
 
 /** Features with a location and finite values for every model field. */
-function collectRegressionSample(
-  features: Feature[],
+function collectRegressionSampleFromSource(
+  source: LayerVectorSource,
   dependent: string,
   explanatory: string[],
   requireLocation = true,
 ): RegressionSample {
-  const coords = requireLocation ? featureCoords(features) : [];
   const out: RegressionSample = { indices: [], coords: [], y: [], x: [] };
+  if (source.geoarrow) {
+    const batch = source.geoarrow;
+    const readY = createGeoArrowNumericReader(batch, dependent, numericFieldValue);
+    const readXs = explanatory.map((field) =>
+      createGeoArrowNumericReader(batch, field, numericFieldValue),
+    );
+    for (let index = 0; index < batch.featureCount; index++) {
+      const yv = readY(index);
+      if (yv === null) continue;
+      const row: number[] = [];
+      let valid = true;
+      for (let c = 0; c < readXs.length; c++) {
+        const v = readXs[c](index);
+        if (v === null) {
+          valid = false;
+          break;
+        }
+        row.push(v);
+      }
+      if (!valid) continue;
+      let position: [number, number] | null = null;
+      if (requireLocation) {
+        position = geoArrowFeatureCoord(batch, index);
+        if (!position) continue;
+      }
+      out.indices.push(index);
+      if (position) out.coords.push(position);
+      out.y.push(yv);
+      out.x.push(row);
+    }
+    return out;
+  }
+  const features = source.geojson!.features;
+  const coords = requireLocation ? featureCoords(features) : [];
   features.forEach((feature, index) => {
     const position = coords[index];
     if (!position && requireLocation) return;
@@ -2062,20 +2323,23 @@ function collectRegressionSample(
 }
 
 /** Reads and validates the dependent / explanatory parameters. */
-function readModelFields(
-  ctx: ProcessingContext,
-): { layer: GeoLibreLayer; dependent: string; explanatory: string[] } | null {
+function readModelFields(ctx: ProcessingContext): {
+  layer: GeoLibreLayer;
+  source: LayerVectorSource;
+  dependent: string;
+  explanatory: string[];
+} | null {
   const layer = getLayer(ctx);
-  if (!layer?.geojson) {
+  const source = resolveLayerVectorSource(layer);
+  if (!layer || !source) {
     ctx.log("Error: layer has no GeoJSON data");
     return null;
   }
   const selected = String(ctx.parameters.dependent ?? "");
-  const dependent = layer.geojson.features.some((feature) =>
-    Object.hasOwn(feature.properties ?? {}, selected),
-  )
-    ? selected
-    : selected.trim();
+  const hasSelected = source.geoarrow
+    ? geoArrowHasOwnProperty(source.geoarrow, selected)
+    : source.geojson!.features.some((feature) => Object.hasOwn(feature.properties ?? {}, selected));
+  const dependent = hasSelected ? selected : selected.trim();
   if (!dependent) {
     ctx.log("Error: choose the dependent variable");
     return null;
@@ -2085,7 +2349,7 @@ function readModelFields(
     ctx.log("Error: list at least one explanatory field (comma-separated)");
     return null;
   }
-  return { layer, dependent, explanatory };
+  return { layer, source, dependent, explanatory };
 }
 
 /** Compact numeric formatting for log tables. */
@@ -2107,7 +2371,12 @@ const MODEL_FIELD_PARAMS = [
     required: true,
     geometryFilter: ["point" as const, "polygon" as const],
   },
-  { id: "dependent", label: "Dependent variable", type: "field" as const, required: true },
+  {
+    id: "dependent",
+    label: "Dependent variable",
+    type: "field" as const,
+    required: true,
+  },
   {
     id: "explanatory",
     label: "Explanatory fields",
@@ -2118,16 +2387,18 @@ const MODEL_FIELD_PARAMS = [
 ];
 
 /** Copies of the sampled features with new properties added. */
-function withModelFields(
-  features: Feature[],
-  indices: number[],
+function withModelFieldsFromSource(
+  source: LayerVectorSource,
+  indices: readonly number[],
   fields: (row: number) => Record<string, number | string>,
 ): Feature[] {
   if (!indices.length) return [];
+  const sampled = materializeSourceFeatures(source, indices);
   const generated = Object.keys(fields(0));
   const sourceNames = new Set<string>();
-  for (const index of indices)
-    for (const name of Object.keys(features[index].properties ?? {})) sourceNames.add(name);
+  for (let row = 0; row < sampled.length; row++) {
+    for (const name of Object.keys(sampled[row].properties ?? {})) sourceNames.add(name);
+  }
   const reserved = new Set([...sourceNames, ...generated]);
   const aliases = new Map<string, string>();
   for (const name of generated) {
@@ -2137,8 +2408,7 @@ function withModelFields(
     reserved.add(alias);
     aliases.set(name, alias);
   }
-  return indices.map((featureIndex, row) => {
-    const feature = features[featureIndex];
+  return sampled.map((feature, row) => {
     const preserved: Record<string, unknown> = { ...feature.properties };
     for (const [name, alias] of aliases)
       if (Object.hasOwn(preserved, name)) preserved[alias] = preserved[name];
@@ -2156,9 +2426,8 @@ export const olsRegressionTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const fields = readModelFields(ctx);
     if (!fields) return;
-    const { layer, dependent, explanatory } = fields;
-    const features = layer.geojson?.features ?? [];
-    const sample = collectRegressionSample(features, dependent, explanatory, false);
+    const { layer, source, dependent, explanatory } = fields;
+    const sample = collectRegressionSampleFromSource(source, dependent, explanatory, false);
     const n = sample.y.length;
     if (n > MAX_OLS_FEATURES) {
       ctx.log(`Error: ${n} features exceeds the ${MAX_OLS_FEATURES}-feature limit.`);
@@ -2166,7 +2435,9 @@ export const olsRegressionTool: ProcessingAlgorithm = {
     }
     if (n <= explanatory.length + 1) {
       ctx.log(
-        `Error: need more than ${explanatory.length + 1} features with numeric values in every model field (found ${n}).`,
+        `Error: need more than ${
+          explanatory.length + 1
+        } features with numeric values in every model field (found ${n}).`,
       );
       return;
     }
@@ -2182,7 +2453,10 @@ export const olsRegressionTool: ProcessingAlgorithm = {
     );
     names.forEach((name, j) => {
       ctx.log(
-        `  ${pad(name, 18)}${pad(fmt(fit.coefficients[j]), 14)}${pad(fmt(fit.standardErrors[j]), 14)}${pad(fmt(fit.tValues[j], 4), 12)}${fmt(fit.pValues[j], 4)}`,
+        `  ${pad(name, 18)}${pad(fmt(fit.coefficients[j]), 14)}${pad(
+          fmt(fit.standardErrors[j]),
+          14,
+        )}${pad(fmt(fit.tValues[j], 4), 12)}${fmt(fit.pValues[j], 4)}`,
       );
     });
     ctx.log(`  R²: ${fmt(fit.r2, 4)}   Adjusted R²: ${fmt(fit.adjR2, 4)}`);
@@ -2190,14 +2464,19 @@ export const olsRegressionTool: ProcessingAlgorithm = {
       `  F(${fit.k - 1}, ${n - fit.k}): ${fmt(fit.fStatistic, 4)}   p: ${fmt(fit.fPValue, 4)}`,
     );
     ctx.log(
-      `  Log-likelihood: ${fmt(fit.logLikelihood, 3)}   AIC: ${fmt(fit.aic, 3)}   AICc: ${fmt(fit.aicc, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}`,
+      `  Log-likelihood: ${fmt(fit.logLikelihood, 3)}   AIC: ${fmt(
+        fit.aic,
+        3,
+      )}   AICc: ${fmt(fit.aicc, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}`,
     );
-    if (n < features.length) {
+    if (n < source.featureCount) {
       ctx.log(
-        `  ${features.length - n} feature(s) without numeric values in every field were left out.`,
+        `  ${
+          source.featureCount - n
+        } feature(s) without numeric values in every field were left out.`,
       );
     }
-    const out = withModelFields(features, sample.indices, (row) => ({
+    const out = withModelFieldsFromSource(source, sample.indices, (row) => ({
       ols_pred: fit.fitted[row],
       ols_resid: fit.residuals[row],
       ols_std_resid: fit.standardizedResiduals[row],
@@ -2249,13 +2528,14 @@ export const gwrTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const fields = readModelFields(ctx);
     if (!fields) return;
-    const { layer, dependent, explanatory } = fields;
-    const features = layer.geojson?.features ?? [];
-    const sample = collectRegressionSample(features, dependent, explanatory);
+    const { layer, source, dependent, explanatory } = fields;
+    const sample = collectRegressionSampleFromSource(source, dependent, explanatory);
     const n = sample.y.length;
-    if (n < features.length)
+    if (n < source.featureCount)
       ctx.log(
-        `Skipped ${features.length - n} feature(s) without a location or numeric values in every model field.`,
+        `Skipped ${
+          source.featureCount - n
+        } feature(s) without a location or numeric values in every model field.`,
       );
     const k = explanatory.length + 1;
     if (n > MAX_GWR_FEATURES) {
@@ -2264,7 +2544,9 @@ export const gwrTool: ProcessingAlgorithm = {
     }
     if (n < k + 3) {
       ctx.log(
-        `Error: need at least ${k + 3} features with numeric values in every model field (found ${n}).`,
+        `Error: need at least ${
+          k + 3
+        } features with numeric values in every model field (found ${n}).`,
       );
       return;
     }
@@ -2293,7 +2575,9 @@ export const gwrTool: ProcessingAlgorithm = {
       }
       bandwidth = found.bandwidth;
       ctx.log(
-        `Bandwidth by AICc golden-section search: ${adaptive ? `${bandwidth} neighbors` : `${fmt(bandwidth, 1)} m`} (${found.evaluations} fits).`,
+        `Bandwidth by AICc golden-section search: ${
+          adaptive ? `${bandwidth} neighbors` : `${fmt(bandwidth, 1)} m`
+        } (${found.evaluations} fits).`,
       );
     }
     const fit = gwr(sample.x, sample.y, dm, bandwidth, options, true);
@@ -2307,24 +2591,34 @@ export const gwrTool: ProcessingAlgorithm = {
     const names = ["intercept", ...explanatory];
     ctx.log(`GWR: ${dependent} ~ ${explanatory.join(" + ")} (n=${n}, ${kernel} kernel)`);
     ctx.log(
-      `  Bandwidth: ${adaptive ? `${bandwidth} neighbors (adaptive)` : `${fmt(bandwidth, 1)} m (fixed)`}`,
+      `  Bandwidth: ${
+        adaptive ? `${bandwidth} neighbors (adaptive)` : `${fmt(bandwidth, 1)} m (fixed)`
+      }`,
     );
     ctx.log(
       `  R²: ${fmt(fit.r2, 4)}   Adjusted R²: ${fmt(fit.adjR2, 4)}   AICc: ${fmt(fit.aicc, 3)}`,
     );
     ctx.log(
-      `  Effective parameters tr(S): ${fmt(fit.traceS, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}   RSS: ${fmt(fit.rss, 4)}`,
+      `  Effective parameters tr(S): ${fmt(fit.traceS, 3)}   σ: ${fmt(
+        Math.sqrt(fit.sigma2),
+        4,
+      )}   RSS: ${fmt(fit.rss, 4)}`,
     );
     if (global) {
       ctx.log(
-        `  Global OLS AICc: ${fmt(global.aicc, 3)} (${fit.aicc < global.aicc - 3 ? "GWR fits better" : "no clear improvement over OLS"})`,
+        `  Global OLS AICc: ${fmt(global.aicc, 3)} (${
+          fit.aicc < global.aicc - 3 ? "GWR fits better" : "no clear improvement over OLS"
+        })`,
       );
     }
     ctx.log(`  ${pad("Local coefficient", 20)}${pad("Min", 12)}${pad("Median", 12)}Max`);
     names.forEach((name, j) => {
       const sorted = fit.coefficients.map((b) => b[j]).sort((a, b) => a - b);
       ctx.log(
-        `  ${pad(name, 20)}${pad(fmt(sorted[0], 4), 12)}${pad(fmt(sorted[Math.floor(sorted.length / 2)], 4), 12)}${fmt(sorted[sorted.length - 1], 4)}`,
+        `  ${pad(name, 20)}${pad(fmt(sorted[0], 4), 12)}${pad(
+          fmt(sorted[Math.floor(sorted.length / 2)], 4),
+          12,
+        )}${fmt(sorted[sorted.length - 1], 4)}`,
       );
     });
     const usedNames = new Set(["gwr_pred", "gwr_resid", "gwr_std_resid", "gwr_local_r2"]);
@@ -2339,7 +2633,7 @@ export const gwrTool: ProcessingAlgorithm = {
       coefficient: uniqueName(`gwr_${name}`),
       t: uniqueName(`gwr_t_${name}`),
     }));
-    const out = withModelFields(features, sample.indices, (row) => {
+    const out = withModelFieldsFromSource(source, sample.indices, (row) => {
       const props: Record<string, number> = {};
       outputNames.forEach(({ coefficient, t }, j) => {
         props[coefficient] = fit.coefficients[row][j];
@@ -2370,10 +2664,23 @@ function toChordSpace(coord: [number, number], radius: number): number[] {
   ];
 }
 
-/** Located features of a layer, with their coordinates. */
-function locatedFeatures(features: Feature[]): { indices: number[]; coords: [number, number][] } {
-  const coords = featureCoords(features);
+/** Located features of a layer source, with their coordinates. */
+function locatedFeaturesFromSource(source: LayerVectorSource): {
+  indices: number[];
+  coords: [number, number][];
+} {
   const out = { indices: [] as number[], coords: [] as [number, number][] };
+  if (source.geoarrow) {
+    const batch = source.geoarrow;
+    for (let i = 0; i < batch.featureCount; i++) {
+      const c = geoArrowFeatureCoord(batch, i);
+      if (!c) continue;
+      out.indices.push(i);
+      out.coords.push(c);
+    }
+    return out;
+  }
+  const coords = featureCoords(source.geojson!.features);
   coords.forEach((c, i) => {
     if (!c) return;
     out.indices.push(i);
@@ -2416,7 +2723,8 @@ export const dbscanTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
@@ -2431,11 +2739,10 @@ export const dbscanTool: ProcessingAlgorithm = {
         ? Math.round(Number(ctx.parameters.minPoints ?? 5))
         : 5,
     );
-    const features = layer.geojson.features;
-    const located = locatedFeatures(features);
+    const located = locatedFeaturesFromSource(source);
     const n = located.coords.length;
-    if (n < features.length)
-      ctx.log(`Skipped ${features.length - n} feature(s) without a location.`);
+    if (n < source.featureCount)
+      ctx.log(`Skipped ${source.featureCount - n} feature(s) without a location.`);
     if (!n) {
       ctx.log("Error: the layer has no locatable features");
       return;
@@ -2457,7 +2764,7 @@ export const dbscanTool: ProcessingAlgorithm = {
     ctx.log(
       `DBSCAN (search distance ${eps} m, minimum ${minPoints} points): ${result.clusterCount} cluster(s), ${noise} noise point(s) of ${n}.`,
     );
-    const out = withModelFields(features, located.indices, (row) => ({
+    const out = withModelFieldsFromSource(source, located.indices, (row) => ({
       cluster: result.labels[row],
       cluster_type: result.labels[row] < 0 ? "noise" : result.core[row] ? "core" : "border",
     }));
@@ -2502,7 +2809,8 @@ export const hdbscanTool: ProcessingAlgorithm = {
   ],
   run: (ctx) => {
     const layer = getLayer(ctx);
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
@@ -2514,11 +2822,10 @@ export const hdbscanTool: ProcessingAlgorithm = {
     );
     const rawSamples = Math.round(Number(ctx.parameters.minSamples ?? 0));
     const minSamples = rawSamples > 0 ? rawSamples : minClusterSize;
-    const features = layer.geojson.features;
-    const located = locatedFeatures(features);
+    const located = locatedFeaturesFromSource(source);
     const n = located.coords.length;
-    if (n < features.length)
-      ctx.log(`Skipped ${features.length - n} feature(s) without a location.`);
+    if (n < source.featureCount)
+      ctx.log(`Skipped ${source.featureCount - n} feature(s) without a location.`);
     if (minSamples > n) {
       ctx.log(`Error: minimum samples must not exceed the ${n} locatable features.`);
       return;
@@ -2547,7 +2854,7 @@ export const hdbscanTool: ProcessingAlgorithm = {
     ctx.log(
       `HDBSCAN (minimum cluster size ${minClusterSize}, minimum samples ${minSamples}): ${result.clusterCount} cluster(s), ${noise} noise point(s) of ${n}.`,
     );
-    const out = withModelFields(features, located.indices, (row) => ({
+    const out = withModelFieldsFromSource(source, located.indices, (row) => ({
       cluster: result.labels[row],
       cluster_prob: result.probabilities[row],
     }));
@@ -2611,23 +2918,19 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const layer = getLayer(ctx);
     const field = String(ctx.parameters.field ?? "");
-    if (!layer?.geojson) {
+    const source = resolveLayerVectorSource(layer);
+    if (!layer || !source) {
       ctx.log("Error: layer has no GeoJSON data");
       return;
     }
-    const sample = collectNumericSample(
-      layer.geojson.features.filter(
-        (feature) => numericFieldValue(feature.properties?.[field]) !== null,
-      ),
-      field,
-    );
-    const skipped = layer.geojson.features.length - sample.features.length;
+    const sample = collectNumericSampleFromSource(source, field, numericFieldValue);
+    const skipped = source.featureCount - sample.indices.length;
     if (skipped)
       ctx.log(`Skipped ${skipped} feature(s) without a location or numeric "${field}" value.`);
     // Duplicate locations make the kriging matrix singular: average them.
     const byLocation = new Map<
       string,
-      { coord: [number, number]; sum: number; count: number; features: Feature[] }
+      { coord: [number, number]; sum: number; count: number; indices: number[] }
     >();
     sample.coords.forEach((coord, i) => {
       const longitude = coord[0] === 180 ? -180 : coord[0];
@@ -2636,13 +2939,13 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
       if (entry) {
         entry.sum += sample.values[i];
         entry.count++;
-        entry.features.push(sample.features[i]);
+        entry.indices.push(sample.indices[i]);
       } else {
         byLocation.set(key, {
           coord,
           sum: sample.values[i],
           count: 1,
-          features: [sample.features[i]],
+          indices: [sample.indices[i]],
         });
       }
     });
@@ -2673,7 +2976,10 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
       return;
     }
     ctx.log(
-      `Empirical semivariogram of "${field}" (n=${n}, ${lags} lags to ${fmt(empirical.maxLag, 1)} m):`,
+      `Empirical semivariogram of "${field}" (n=${n}, ${lags} lags to ${fmt(
+        empirical.maxLag,
+        1,
+      )} m):`,
     );
     ctx.log(`  ${pad("Lag (m)", 14)}${pad("Semivariance", 16)}Pairs`);
     for (const bin of empirical.bins) {
@@ -2687,7 +2993,10 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
     const models = choice === "compare" ? VARIOGRAM_MODELS : [choice as VariogramModel];
     let best: { fit: VariogramFit; cv: KrigingCrossValidation } | null = null;
     ctx.log(
-      `  ${pad("Model", 13)}${pad("Nugget", 12)}${pad("Partial sill", 14)}${pad("Range (m)", 12)}${pad("ME", 11)}${pad("RMSE", 11)}RMSSE`,
+      `  ${pad("Model", 13)}${pad("Nugget", 12)}${pad("Partial sill", 14)}${pad(
+        "Range (m)",
+        12,
+      )}${pad("ME", 11)}${pad("RMSE", 11)}RMSSE`,
     );
     for (const model of models) {
       if (ctx.signal?.aborted) return;
@@ -2707,7 +3016,13 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
         continue;
       }
       ctx.log(
-        `  ${pad(model, 13)}${pad(fmt(fit.nugget, 4), 12)}${pad(fmt(fit.sill, 4), 14)}${pad(fmt(fit.range, 1), 12)}${pad(fmt(cv.meanError, 4), 11)}${pad(fmt(cv.rmse, 4), 11)}${fmt(cv.rmsse, 3)}`,
+        `  ${pad(model, 13)}${pad(fmt(fit.nugget, 4), 12)}${pad(
+          fmt(fit.sill, 4),
+          14,
+        )}${pad(fmt(fit.range, 1), 12)}${pad(fmt(cv.meanError, 4), 11)}${pad(
+          fmt(cv.rmse, 4),
+          11,
+        )}${fmt(cv.rmsse, 3)}`,
       );
       if (!best || cv.rmse < best.cv.rmse) best = { fit, cv };
     }
@@ -2717,19 +3032,25 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
     }
     const { fit, cv } = best;
     ctx.log(
-      `Leave-one-out cross-validation (${fit.model}): mean error ${fmt(cv.meanError, 4)}, RMSE ${fmt(cv.rmse, 4)}, mean standardized error ${fmt(cv.meanStandardizedError, 4)}, RMSSE ${fmt(cv.rmsse, 3)}, r ${fmt(cv.correlation, 3)}.`,
+      `Leave-one-out cross-validation (${fit.model}): mean error ${fmt(
+        cv.meanError,
+        4,
+      )}, RMSE ${fmt(cv.rmse, 4)}, mean standardized error ${fmt(
+        cv.meanStandardizedError,
+        4,
+      )}, RMSSE ${fmt(cv.rmsse, 3)}, r ${fmt(cv.correlation, 3)}.`,
     );
     ctx.log(
       "  Mean error near 0 means unbiased; RMSSE near 1 means the kriging variance is realistic (above 1: underestimated, below 1: overestimated).",
     );
-    const rows = sites.flatMap((site, index) =>
-      site.features.map((feature) => ({ feature, index })),
+    const rows = sites.flatMap((site, siteIndex) =>
+      site.indices.map((featureIndex) => ({ featureIndex, siteIndex })),
     );
-    const out = withModelFields(
-      rows.map((row) => row.feature),
-      rows.map((_, i) => i),
+    const out = withModelFieldsFromSource(
+      source,
+      rows.map((row) => row.featureIndex),
       (row) => {
-        const i = rows[row].index;
+        const i = rows[row].siteIndex;
         return {
           cv_observed: z[i],
           cv_pred: cv.predicted[i],

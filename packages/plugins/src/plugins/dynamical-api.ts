@@ -334,6 +334,51 @@ export function datasetMapSupport(dataset: DynamicalDataset): DynamicalMapSuppor
   return largest > 0 && largest <= MAX_REGIONAL_CHUNK_BYTES ? "regional" : "time-series";
 }
 
+/** CF units of a longitude (`degree_east`) or latitude (`degree_north`) coordinate. */
+const LONGITUDE_UNITS = /^degrees?_?(east|e)$/i;
+const LATITUDE_UNITS = /^degrees?_?(north|n)$/i;
+
+/**
+ * Whether a dataset's horizontal grid is plain latitude/longitude, judged by the CF units of its
+ * spatial dimensions rather than their names: Google WeatherNext names its degree axes `x`/`y`.
+ * A rotated-pole grid (ECCC HRDPS) counts in bare `degrees`, which places nothing on the Earth by
+ * itself, and a projected one in metres, so neither passes.
+ */
+export function isGeographicGrid(dataset: DynamicalDataset): boolean {
+  const spatial = Object.values(dataset.dimensions).filter((dim) => dim.type === "spatial");
+  const x = spatial.find((dim) => dim.axis === "x");
+  const y = spatial.find((dim) => dim.axis === "y");
+  return Boolean(x && y && LONGITUDE_UNITS.test(x.unit ?? "") && LATITUDE_UNITS.test(y.unit ?? ""));
+}
+
+/**
+ * Why the 3D globe cannot draw a dataset the 2D map can, or null when it can.
+ *
+ * The globe draws Zarr through zarr-cesium, which places EPSG:4326 and EPSG:3857 grids only, draws
+ * nothing for a grid whose longitudes run 0 to 360, and has no minimum zoom. So a projected or
+ * rotated grid (HRRR's Lambert, HRDPS's rotated pole) cannot be placed, a 0-360 grid (WeatherNext)
+ * draws blank, and a regional dataset would read every chunk of the globe at once. Only a map-ready
+ * latitude/longitude grid on -180 to 180 draws there, whatever its dimensions are named.
+ *
+ * This is the one place the globe's Zarr limits are spelled out for the panel.
+ *
+ * Returns:
+ *   `"projected"`, `"wrapped"` or `"regional"` for a dataset the 2D map draws but the globe
+ *   cannot, the 2D answer `"time-series"` for one neither can, and null for one both draw.
+ */
+export function datasetGlobeUnsupported(
+  dataset: DynamicalDataset,
+): "projected" | "wrapped" | "regional" | "time-series" | null {
+  const support = datasetMapSupport(dataset);
+  if (support === "time-series") return "time-series";
+  if (!isGeographicGrid(dataset)) return "projected";
+  const x = Object.values(dataset.dimensions).find(
+    (dim) => dim.type === "spatial" && dim.axis === "x",
+  );
+  if (Math.max(...(x?.extent ?? []).map(Number).filter(Number.isFinite)) > 180) return "wrapped";
+  return support === "regional" ? "regional" : null;
+}
+
 /** Whether a variable's chunks hold more slices than a whole-world view can afford. */
 export function needsRegionalView(dataset: DynamicalDataset, variable: DynamicalVariable): boolean {
   return slicesPerChunk(dataset, variable) > MAX_SLICES_PER_CHUNK;
@@ -515,20 +560,6 @@ export function isTemporalDimension(dataset: DynamicalDataset, name: string): bo
 export function defaultSliceIndex(dataset: DynamicalDataset, name: string, length: number): number {
   if (length <= 0) return 0;
   return isTemporalDimension(dataset, name) ? length - 1 : 0;
-}
-
-/**
- * The selector value that names step `index` of a dimension.
- *
- * The renderer matches a number against the coordinate values first and falls back to reading it
- * as an index, so an index is passed — it survives a coordinate array the renderer cannot read —
- * unless it happens to equal a different step's coordinate, which would select that step instead.
- */
-export function sliceSelectorValue(index: number, coordinates: readonly number[]): number {
-  const collision = coordinates.indexOf(index);
-  if (collision < 0 || collision === index) return index;
-  const value = coordinates[index];
-  return Number.isFinite(value) ? value : index;
 }
 
 /** `2026-10-07 06:00 UTC`. */

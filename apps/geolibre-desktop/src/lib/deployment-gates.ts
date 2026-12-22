@@ -32,8 +32,10 @@ const COMMAND_CAPABILITY_PREFIXES: ReadonlyArray<readonly [string, DeploymentCap
   // tables disagreeing is what leaves an action hidden in the menu but live in
   // the palette.
   ["project.print-layout", "export:data"],
+  ["project.offline-data-package", "export:data"],
   ["project.share", "export:data"],
   ["project.export-geojson-zip", "export:data"],
+  ["project.export-feature-images", "export:data"],
   // Includes opening a different project: a deployment that pins what may be
   // authored also pins which project is on screen.
   ["project.", "project:edit"],
@@ -44,6 +46,7 @@ const COMMAND_CAPABILITY_PREFIXES: ReadonlyArray<readonly [string, DeploymentCap
   ["plugin.", "plugins:install"],
   ["settings.manage-plugins", "plugins:install"],
   ["settings.", "settings:manage"],
+  ["workspace.", "settings:manage"],
   // `control.`, `view.`, and `help.` are unprivileged: they move the camera,
   // toggle map decorations, and open documentation. A locked-down deployment
   // still wants all of them.
@@ -128,6 +131,8 @@ const BROWSER_ONLY_RASTER_TOOLS = [
   "speckle-filter",
   "sar-rgb",
   "flood-map",
+  "cut-fill",
+  "building-shadows",
 ] as const;
 
 /**
@@ -172,7 +177,9 @@ const COMMAND_PRIVILEGE_PREFIXES: ReadonlyArray<readonly [string, CommandPrivile
   // collaboration both put the project on a server outside this machine. Matches
   // how the Project menu gates the same three actions.
   ["project.print-layout", any("export:image")],
+  ["project.offline-data-package", any("export:data")],
   ["project.export-geojson-zip", any("export:data")],
+  ["project.export-feature-images", any("export:data")],
   ["project.share", any("project:share")],
   ["project.collaborate", any("project:share")],
   // Covers `project.save-as` as well as `project.save`.
@@ -180,6 +187,7 @@ const COMMAND_PRIVILEGE_PREFIXES: ReadonlyArray<readonly [string, CommandPrivile
   ["plugin.", any("plugins:install")],
   ["settings.manage-plugins", any("plugins:install")],
   ["settings.", any("settings:manage")],
+  ["workspace.", any("settings:manage")],
   // `project.new` / `project.open-*`, `control.`, `view.`, and `help.` are
   // unprivileged: this vocabulary has no "may author the project at all" term,
   // and the rest move the camera, toggle decorations, and open documentation.
@@ -245,6 +253,7 @@ export function filterCommandsByPrivileges(
  */
 const PROJECT_MENU_ITEM_CAPABILITIES: Readonly<Record<string, DeploymentCapability>> = {
   "project.new": "project:edit",
+  "project.newWindow": "project:edit",
   // Opening (from a file, from the recent list, from a QGIS/ArcGIS import) puts
   // a different project on screen, which is exactly what a pinned deployment
   // does not want; it is also the path by which the app reads arbitrary files.
@@ -262,12 +271,15 @@ const PROJECT_MENU_ITEM_CAPABILITIES: Readonly<Record<string, DeploymentCapabili
   // Everything that gets data or a rendering back out of the deployment.
   "project.share": "export:data",
   "project.exportHtml": "export:data",
+  "project.exportLightweightHtml": "export:data",
   "project.exportLayerStyles": "export:data",
   "project.exportLayers": "export:data",
   "project.exportGeojsonZip": "export:data",
+  "project.exportFeatureImages": "export:data",
   "project.print": "export:data",
   "project.printLayout": "export:data",
   "project.offlineRegion": "export:data",
+  "project.offlineDataPackage": "export:data",
 };
 
 /**

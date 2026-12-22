@@ -1,6 +1,7 @@
 import { geojsonHasZCoordinates, styleValue, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import {
+  DEFAULT_ROUTE_ANIMATION_SETTINGS,
   ROUTE_ANIM_SPEED_MAX,
   ROUTE_ANIM_SPEED_MIN,
   ROUTE_FOLLOW_PITCH_MAX,
@@ -9,7 +10,9 @@ import {
   ROUTE_FOLLOW_ZOOM_MIN,
   ROUTE_MARKER_STYLES,
   RouteVideoUnsupportedError,
+  type RouteAnimationSettings,
   closeRouteAnimationPanel,
+  getRouteAnimationApp,
   getRouteAnimationDurationSeconds,
   getRouteAnimationSnapshot,
   isRouteAnimationPanelVisible,
@@ -21,27 +24,64 @@ import {
   setRouteAnimationRoute,
   setRouteAnimationSettings,
   subscribeRouteAnimation,
+  subscribeRouteAnimationEngineDetach,
   subscribeRouteAnimationPanel,
   toggleRouteAnimationPlaying,
   videoExtensionForMime,
 } from "@geolibre/plugins/maplibre-route-animation";
 import { LocalizedError } from "@geolibre/plugins/runtime";
-import { type RouteMarkerStyle } from "@geolibre/plugins";
+import { type GeoLibreAppAPI, type RouteMarkerStyle } from "@geolibre/plugins";
 import { flattenToLine, flattenToRoute } from "@geolibre/plugins/route-animation-geometry";
-import { Button, Select, Slider } from "@geolibre/ui";
+import { AIRCRAFT_DEFAULT_SPEED_MPS, haversineMeters } from "@geolibre/plugins/route-flight-plan";
 import {
+  FLIGHT_PLAN_HEIGHT_MAX_M,
+  FLIGHT_PLAN_HEIGHT_MIN_M,
+  FLIGHT_PLAN_MAX_DISTANCE_M,
+  FLIGHT_PLAN_MAX_SEGMENTS,
+  type FlightPlan,
+} from "@geolibre/plugins/route-flight-plan-feature";
+import {
+  clearFlightPlan,
+  finishFlightPlan,
+  getFlightPlanGroundMissing,
+  isFlightPlanning,
+  resumeFlightPlan,
+  removeLastFlightPlanPoint,
+  startFlightPlan,
+  subscribeFlightPlanTool,
+  updateFlightPlanOptions,
+  type FlightPlanOptions,
+} from "@geolibre/plugins/route-flight-plan-tool";
+import {
+  ROUTE_BUILTIN_MODEL_SCALE_MAX,
+  ROUTE_BUILTIN_MODEL_SCALE_MIN,
+  ROUTE_MODEL_SCALE_MAX,
+  ROUTE_MODEL_SCALE_MIN,
+  type RouteAircraftChoice,
+  isAllowedRouteModelUrl,
+} from "@geolibre/plugins/route-animation-model";
+import { Button, Input, Select, Slider } from "@geolibre/ui";
+import {
+  Box,
   ChevronDown,
   ChevronUp,
   Circle,
   Compass,
+  Drone,
   Film,
+  Helicopter,
   Mountain,
   Navigation,
+  Route,
   Pause,
+  Plane,
   Play,
+  Plus,
   Repeat,
+  Rotate3d,
   Search,
   Spline,
+  Undo2,
   Video,
   X,
 } from "lucide-react";
@@ -49,6 +89,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
   useEffect,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -65,6 +106,69 @@ const VIDEO_MIME = pickRouteVideoMimeType();
 // Which container the browser will actually produce, so the button can honestly
 // say "MP4" or fall back to "WebM" (Firefox can't encode MP4 via MediaRecorder).
 const VIDEO_EXTENSION = VIDEO_MIME ? videoExtensionForMime(VIDEO_MIME) : "mp4";
+
+/** The aircraft chips, in display order, with their icon and catalog label key. */
+const AIRCRAFT_OPTIONS = [
+  { value: "drone", Icon: Drone, labelKey: "toolbar.routeAnimation.aircraftDrone" },
+  { value: "plane", Icon: Plane, labelKey: "toolbar.routeAnimation.aircraftPlane" },
+  { value: "helicopter", Icon: Helicopter, labelKey: "toolbar.routeAnimation.aircraftHelicopter" },
+  { value: "custom", Icon: Box, labelKey: "toolbar.routeAnimation.aircraftCustom" },
+] as const satisfies readonly {
+  value: RouteAircraftChoice;
+  Icon: typeof Drone;
+  labelKey: string;
+}[];
+
+// The Size slider moves on a log scale, so every step changes the size by the
+// same percentage. Both ranges are multipliers: a built-in scales its real
+// size (0.25x to 4x), and a custom model multiplies the model's own size
+// (glTF models are usually authored in meters). The stored value stays inside
+// ROUTE_MODEL_SCALE_MIN..MAX; saved projects may hold any value in that range.
+const BUILTIN_SIZE_RANGE = [ROUTE_BUILTIN_MODEL_SCALE_MIN, ROUTE_BUILTIN_MODEL_SCALE_MAX] as const;
+const CUSTOM_SIZE_RANGE = [0.01, 100] as const;
+const SIZE_SLIDER_STEP = 0.01;
+
+/** Round a log-scale slider position back to a size with 3 significant digits. */
+function sizeFromSlider(position: number): number {
+  const size = Number((10 ** position).toPrecision(3));
+  return clamp(size, ROUTE_MODEL_SCALE_MIN, ROUTE_MODEL_SCALE_MAX);
+}
+
+/** Nose directions a custom model can be turned to, in degrees clockwise from the route direction. */
+const NOSE_DIRECTIONS = [0, 90, 180, 270] as const;
+
+/** A heading offset as one of {@link NOSE_DIRECTIONS}: the setting holds -180..180, so -90 is 270. */
+function noseDirectionOf(offset: number): number {
+  const wrapped = (((Math.round(offset / 90) * 90) % 360) + 360) % 360;
+  return wrapped;
+}
+
+/**
+ * Whether a typed link can be saved: an allowed scheme and, for http and https,
+ * a link that parses with a host. A half-typed link such as `https:` or
+ * `https://` cannot.
+ */
+function isSavableModelUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!isAllowedRouteModelUrl(trimmed)) return false;
+  if (!/^https?:/i.test(trimmed)) return true;
+  try {
+    return new URL(trimmed).host.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a link has a scheme we can't load (so the panel should say so). */
+const HAS_SCHEME = /^\s*[a-z][a-z0-9+.-]*:/i;
+
+/** True for a speed the panel itself would set: the app default or an aircraft's default. */
+function isDefaultSpeed(speed: number): boolean {
+  return (
+    speed === DEFAULT_ROUTE_ANIMATION_SETTINGS.speedMps ||
+    Object.values(AIRCRAFT_DEFAULT_SPEED_MPS).includes(speed)
+  );
+}
 
 /** Recording lifecycle: idle, capturing the canvas, or writing the file. */
 type RecordStatus = "idle" | "recording" | "saving";
@@ -115,6 +219,14 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
       .map((layer) => layer.id)
       .join(","),
   );
+  // The selected layer's data object. Store updates replace it, so a layer that
+  // is rebuilt in place (the flight plan once terrain loads) re-resolves the
+  // route; edits to style or visibility keep the same object and do not.
+  const { layerId: selectedLayerId } = settings;
+  const selectedGeojson = useAppStore((s) => {
+    const layer = s.layers.find((l) => l.id === selectedLayerId);
+    return layer?.type === "geojson" ? layer.geojson : undefined;
+  });
   const [lineLayers, setLineLayers] = useState<LineLayerOption[]>([]);
   const [collapsed, setCollapsed] = useState(false);
   const [position, setPosition] = useState(() => ({
@@ -132,6 +244,43 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
   // frozen (the recorder owns playback) and the panel can't be closed/collapsed
   // out from under the running capture.
   const busy = recordStatus !== "idle";
+
+  // Flight plan: the tool's own state (collecting clicks, terrain notice) lives
+  // outside the settings, so it is read through its subscription.
+  const planning = useSyncExternalStore(
+    subscribeFlightPlanTool,
+    isFlightPlanning,
+    isFlightPlanning,
+  );
+  const groundMissing = useSyncExternalStore(
+    subscribeFlightPlanTool,
+    getFlightPlanGroundMissing,
+    getFlightPlanGroundMissing,
+  );
+  useEffect(() => {
+    // The plan layer is saved with the project, so an existing one is left as it
+    // is (and the user's route choice and progress with it). Only a missing layer
+    // is built, and the tool follows the terrain while the plan exists.
+    const app = getRouteAnimationApp();
+    if (app) resumeFlightPlan(app);
+    // Stop collecting clicks when the panel closes or the map or globe is swapped.
+    const stopOnDetach = subscribeRouteAnimationEngineDetach(finishFlightPlan);
+    return () => {
+      stopOnDetach();
+      finishFlightPlan();
+    };
+  }, []);
+
+  // A recording captures the route as it is, so map clicks must not change it.
+  useEffect(() => {
+    if (busy) finishFlightPlan();
+  }, [busy]);
+
+  // Picking an aircraft sets its default speed, unless the user has set the
+  // speed by hand. Starts as "set by hand" when the speed the panel opens with
+  // is not one of the defaults (a saved project's own speed); the speed slider
+  // sets it. Applying a default never clears it.
+  const speedByHand = useRef(!isDefaultSpeed(getRouteAnimationSnapshot().speedMps));
 
   // Whether the selected layer is drawn elevated ("3D (Z values)") and how, kept
   // in a store-derived key so tweaking the exaggeration/offset in the Style
@@ -169,6 +318,12 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     markerStyle,
     showTrail,
     color,
+    aircraft,
+    modelUrl,
+    modelScale,
+    modelBank,
+    modelHeadingOffset,
+    flightPlan,
   } = settings;
 
   // Discover which geojson layers contain line geometry. Resolution is async for
@@ -180,7 +335,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     let cancelled = false;
     const map = mapControllerRef.current?.getMap() ?? undefined;
     const candidates = useAppStore.getState().layers.filter((layer) => layer.type === "geojson");
-    (async () => {
+    void (async () => {
       const resolved = await Promise.all(
         candidates.map(async (layer) => {
           const fc = await resolveLayerGeojson(layer, map).catch(() => null);
@@ -197,9 +352,10 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
   }, [geojsonLayerKey, mapControllerRef]);
 
   // Resolve the selected layer's geometry and hand it to the engine. Re-runs on
-  // selection change or when the set of geojson layers changes (not on unrelated
-  // per-layer edits). `setRouteAnimationRoute` no-ops when the geometry is
-  // unchanged, so playback is never reset by this.
+  // selection change, when the set of geojson layers changes, or when the
+  // selected layer's data is replaced (not on unrelated per-layer edits).
+  // `setRouteAnimationRoute` no-ops when the geometry is unchanged, so playback
+  // is never reset by this.
   useEffect(() => {
     let cancelled = false;
     if (!layerId) {
@@ -218,7 +374,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
       return;
     }
     const map = mapControllerRef.current?.getMap() ?? undefined;
-    (async () => {
+    void (async () => {
       const fc = await resolveLayerGeojson(layer, map).catch(() => null);
       if (cancelled) return;
       const { coords, elevations } = flattenToRoute(fc);
@@ -231,7 +387,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [layerId, geojsonLayerKey, mapControllerRef]);
+  }, [layerId, geojsonLayerKey, selectedGeojson, mapControllerRef]);
 
   // Tell the engine how the selected layer is drawn (flat vs elevated), so the
   // marker/trail ride the visualized 3D line. Re-runs when the layer's 3D style
@@ -359,13 +515,20 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
 
   return (
     <div
-      className="absolute z-30 rounded-lg border border-border map-glass shadow-lg"
-      style={{ left: position.x, top: position.y, width: PANEL_WIDTH }}
+      className="absolute z-30 flex flex-col rounded-lg border border-border map-glass shadow-lg"
+      style={{
+        left: position.x,
+        top: position.y,
+        width: PANEL_WIDTH,
+        // Stay inside the map however far the panel was dragged down or how
+        // tall it grows; the body scrolls instead of the page.
+        maxHeight: `calc(100% - ${position.y + EDGE_MARGIN}px)`,
+      }}
       role="dialog"
       aria-label={t("toolbar.routeAnimation.title")}
     >
       <div
-        className="flex cursor-grab items-center gap-2 rounded-t-lg border-b border-border bg-muted/40 px-3 py-2 active:cursor-grabbing"
+        className="flex shrink-0 cursor-grab items-center gap-2 rounded-t-lg border-b border-border bg-muted/40 px-3 py-2 active:cursor-grabbing"
         onPointerDown={handleDragStart}
       >
         <Navigation className="h-4 w-4 text-blue-500" />
@@ -423,7 +586,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
       </div>
 
       {!collapsed && (
-        <div className="space-y-3 p-3">
+        <div className="space-y-3 overflow-y-auto p-3">
           <label className="block space-y-1">
             <span className="block text-xs text-muted-foreground">
               {t("toolbar.routeAnimation.layer")}
@@ -451,6 +614,13 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
               ))}
             </Select>
           </label>
+
+          <FlightPlanSection
+            plan={flightPlan}
+            planning={planning}
+            groundMissing={groundMissing}
+            disabled={busy}
+          />
 
           <div className="flex items-center gap-1.5">
             <Button
@@ -499,7 +669,10 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
             value={speedMps}
             disabled={busy}
             format={(v) => `${Math.round(v)} m/s`}
-            onChange={(v) => setRouteAnimationSettings({ speedMps: v })}
+            onChange={(v) => {
+              speedByHand.current = true;
+              setRouteAnimationSettings({ speedMps: v });
+            }}
           />
 
           <div className="flex items-center gap-2">
@@ -511,11 +684,16 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
                 aria-label={t("toolbar.routeAnimation.marker")}
                 value={markerStyle}
                 disabled={busy}
-                onChange={(e) =>
-                  setRouteAnimationSettings({
-                    markerStyle: e.target.value as RouteMarkerStyle,
-                  })
-                }
+                onChange={(e) => {
+                  const next = e.target.value as RouteMarkerStyle;
+                  const patch: Partial<RouteAnimationSettings> = { markerStyle: next };
+                  // The 3D aircraft flies at its own pace (the drone's, unless the
+                  // user has set one); the other markers keep the speed.
+                  if (next === "model" && aircraft !== "custom" && !speedByHand.current) {
+                    patch.speedMps = AIRCRAFT_DEFAULT_SPEED_MPS[aircraft];
+                  }
+                  setRouteAnimationSettings(patch);
+                }}
               >
                 {ROUTE_MARKER_STYLES.map((style) => (
                   <option key={style} value={style}>
@@ -525,6 +703,20 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
               </Select>
             </div>
           </div>
+
+          {/* 3D aircraft options: which aircraft, its size, banking and (for a custom
+            model) the link. Only shown while the marker is the 3D aircraft. */}
+          {markerStyle === "model" && (
+            <AircraftOptions
+              aircraft={aircraft}
+              modelUrl={modelUrl}
+              modelScale={modelScale}
+              modelBank={modelBank}
+              modelHeadingOffset={modelHeadingOffset}
+              speedByHand={speedByHand}
+              disabled={busy}
+            />
+          )}
 
           <div className="flex flex-wrap items-center gap-1.5">
             <input
@@ -685,7 +877,13 @@ interface SliderRowProps {
   value: number;
   disabled?: boolean;
   format: (value: number) => string;
-  onChange: (value: number) => void;
+  onChange?: (value: number) => void;
+  /**
+   * When set, dragging only moves the thumb and the label; `onChange` is not
+   * called, and `onCommit` gets the final value when the pointer is released
+   * (or a key is pressed). For settings that are costly to apply.
+   */
+  onCommit?: (value: number) => void;
 }
 
 function SliderRow({
@@ -698,7 +896,11 @@ function SliderRow({
   disabled,
   format,
   onChange,
+  onCommit,
 }: SliderRowProps) {
+  // The value shown while a commit-on-release slider is being dragged.
+  const [dragValue, setDragValue] = useState<number | null>(null);
+  const shown = onCommit && dragValue !== null ? dragValue : value;
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between text-xs">
@@ -706,17 +908,615 @@ function SliderRow({
           {icon}
           {label}
         </span>
-        <span className="tabular-nums text-foreground">{format(value)}</span>
+        <span className="tabular-nums text-foreground">{format(shown)}</span>
       </div>
       <Slider
         aria-label={label}
         min={min}
         max={max}
         step={step}
-        value={[value]}
+        value={[shown]}
         disabled={disabled}
-        onValueChange={([v]: number[]) => onChange(v ?? value)}
+        onValueChange={([v]: number[]) => {
+          if (onCommit) setDragValue(v ?? value);
+          else onChange?.(v ?? value);
+        }}
+        onValueCommit={
+          onCommit
+            ? ([v]: number[]) => {
+                setDragValue(null);
+                onCommit(v ?? value);
+              }
+            : undefined
+        }
       />
+    </div>
+  );
+}
+
+/** Largest height the sliders offer, by reference. Typed values may go further (the plan clamps them). */
+const PLAN_HEIGHT_SLIDER_MAX = { agl: 3000, msl: 9000 } as const;
+
+/** Length of a plan along its points, in metres. */
+function planLengthMeters(plan: FlightPlan): number {
+  let total = 0;
+  for (let i = 1; i < plan.points.length; i += 1) {
+    total += haversineMeters(plan.points[i - 1]!, plan.points[i]!);
+  }
+  return total;
+}
+
+interface FlightPlanSectionProps {
+  plan: FlightPlan | null;
+  planning: boolean;
+  groundMissing: boolean;
+  disabled: boolean;
+}
+
+/**
+ * True while planning and another map tool (Identify, selection, GeoEditor) is
+ * active, which makes the tool ignore clicks. Follows the host's tool changes.
+ */
+function useOtherMapTool(app: GeoLibreAppAPI | null, planning: boolean): boolean {
+  const [active, setActive] = useState(false);
+  useEffect(() => {
+    if (!planning || !app) {
+      setActive(false);
+      return;
+    }
+    setActive((app.getActiveMapTool?.() ?? null) !== null);
+    return app.onActiveMapToolChange?.((tool) => setActive(tool !== null));
+  }, [app, planning]);
+  return planning && active;
+}
+
+/**
+ * Flight plan: click A, B and stops on the map, then choose how high to fly
+ * along the way. The tool (route-flight-plan-tool) owns the clicks, the saved
+ * plan and the "Flight plan" line that Route Animation flies; this section only
+ * calls it.
+ */
+function FlightPlanSection({ plan, planning, groundMissing, disabled }: FlightPlanSectionProps) {
+  const { t } = useTranslation();
+  const [noMap, setNoMap] = useState(false);
+  const modeId = useId();
+  const app = getRouteAnimationApp();
+  const otherTool = useOtherMapTool(app, planning);
+
+  const update = (options: FlightPlanOptions) => {
+    if (app) updateFlightPlanOptions(app, options);
+  };
+  const togglePlanning = () => {
+    if (planning) {
+      finishFlightPlan();
+      return;
+    }
+    if (app) setNoMap(!startFlightPlan(app));
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ToggleChip
+          active={planning}
+          icon={<Route className="h-3.5 w-3.5" />}
+          label={t("toolbar.routeAnimation.flightPlan.plan")}
+          disabled={disabled || !app}
+          onClick={togglePlanning}
+        />
+      </div>
+      {planning && (
+        <p className="text-xs text-muted-foreground">
+          {t("toolbar.routeAnimation.flightPlan.hint")}
+        </p>
+      )}
+      {planning && otherTool && (
+        <p role="status" className="text-xs text-amber-600 dark:text-amber-400">
+          {t("toolbar.routeAnimation.flightPlan.otherToolHint")}
+        </p>
+      )}
+      {noMap && !planning && (
+        <p role="alert" className="text-xs text-destructive">
+          {t("toolbar.routeAnimation.flightPlan.noMap")}
+        </p>
+      )}
+      {plan && (
+        <div
+          role="group"
+          aria-label={t("toolbar.routeAnimation.flightPlan.title")}
+          className="space-y-2 rounded-md border border-border bg-muted/30 p-2"
+        >
+          <p className="text-xs tabular-nums text-foreground">
+            {plan.points.length === 1
+              ? t("toolbar.routeAnimation.flightPlan.draftHint")
+              : t("toolbar.routeAnimation.flightPlan.summary", {
+                  count: plan.points.length,
+                  km: planLengthMeters(plan) / 1000,
+                })}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs"
+              disabled={disabled || !app}
+              onClick={() => app && removeLastFlightPlanPoint(app)}
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              {t("toolbar.routeAnimation.flightPlan.undo")}
+            </Button>
+            {planning && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => finishFlightPlan()}
+              >
+                {t("toolbar.routeAnimation.flightPlan.finish")}
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={disabled || !app}
+              onClick={() => app && clearFlightPlan(app)}
+            >
+              {t("toolbar.routeAnimation.flightPlan.clear")}
+            </Button>
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor={modeId} className="text-xs text-muted-foreground">
+              {t("toolbar.routeAnimation.flightPlan.heightMode")}
+            </label>
+            <Select
+              id={modeId}
+              value={plan.mode}
+              disabled={disabled}
+              onChange={(e) => {
+                const mode = e.target.value === "msl" ? "msl" : "agl";
+                // Heights below 0 are only valid as altitudes: lift them when
+                // switching to above ground, so the plan stays as shown.
+                const floor = mode === "msl" ? FLIGHT_PLAN_HEIGHT_MIN_M : 0;
+                update({
+                  mode,
+                  height: Math.max(floor, plan.height),
+                  segments: plan.segments.map((s) => ({ ...s, height: Math.max(floor, s.height) })),
+                });
+              }}
+            >
+              <option value="agl">{t("toolbar.routeAnimation.flightPlan.modeAgl")}</option>
+              <option value="msl">{t("toolbar.routeAnimation.flightPlan.modeMsl")}</option>
+            </Select>
+          </div>
+          <SliderRow
+            label={t("toolbar.routeAnimation.flightPlan.height")}
+            min={0}
+            max={PLAN_HEIGHT_SLIDER_MAX[plan.mode]}
+            step={10}
+            value={plan.height}
+            // Once stretches exist they set every height; this one is ignored.
+            disabled={disabled || plan.segments.length > 0}
+            format={(v) => `${Math.round(v)} m`}
+            // Each change re-samples the terrain, so apply it on release.
+            onCommit={(v) => update({ height: v })}
+          />
+          {plan.segments.length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              {t("toolbar.routeAnimation.flightPlan.heightFromStretches")}
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <NumberField
+              label={t("toolbar.routeAnimation.flightPlan.takeoff")}
+              value={plan.takeoffMeters}
+              min={0}
+              max={FLIGHT_PLAN_MAX_DISTANCE_M}
+              step={50}
+              disabled={disabled}
+              onCommit={(v) => update({ takeoffMeters: v })}
+            />
+            <NumberField
+              label={t("toolbar.routeAnimation.flightPlan.landing")}
+              value={plan.landingMeters}
+              min={0}
+              max={FLIGHT_PLAN_MAX_DISTANCE_M}
+              step={50}
+              disabled={disabled}
+              onCommit={(v) => update({ landingMeters: v })}
+            />
+          </div>
+
+          <div className="space-y-1.5 border-t border-border pt-2">
+            <span className="block text-xs text-muted-foreground">
+              {t("toolbar.routeAnimation.flightPlan.stretches")}
+            </span>
+            {plan.segments.map((segment, index) => (
+              <div key={index} className="flex items-end gap-1.5">
+                <NumberField
+                  label={t("toolbar.routeAnimation.flightPlan.stretchLength", {
+                    n: index + 1,
+                  })}
+                  value={Number((segment.lengthMeters / 1000).toFixed(3))}
+                  min={0}
+                  max={FLIGHT_PLAN_MAX_DISTANCE_M / 1000}
+                  positive
+                  step={0.1}
+                  disabled={disabled}
+                  onCommit={(km) =>
+                    update({
+                      segments: plan.segments.map((s, i) =>
+                        i === index ? { ...s, lengthMeters: km * 1000 } : s,
+                      ),
+                    })
+                  }
+                />
+                <NumberField
+                  label={t("toolbar.routeAnimation.flightPlan.stretchHeight", {
+                    n: index + 1,
+                  })}
+                  value={segment.height}
+                  min={plan.mode === "msl" ? FLIGHT_PLAN_HEIGHT_MIN_M : 0}
+                  max={FLIGHT_PLAN_HEIGHT_MAX_M}
+                  step={10}
+                  disabled={disabled}
+                  onCommit={(h) =>
+                    update({
+                      segments: plan.segments.map((s, i) =>
+                        i === index ? { ...s, height: h } : s,
+                      ),
+                    })
+                  }
+                />
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 shrink-0"
+                  disabled={disabled}
+                  aria-label={t("toolbar.routeAnimation.flightPlan.removeStretch", {
+                    n: index + 1,
+                  })}
+                  onClick={() =>
+                    update({
+                      segments: plan.segments.filter((_, i) => i !== index),
+                    })
+                  }
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ))}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs"
+              // The plan keeps at most this many stretches.
+              disabled={disabled || !app || plan.segments.length >= FLIGHT_PLAN_MAX_SEGMENTS}
+              onClick={() => {
+                const last = plan.segments[plan.segments.length - 1];
+                update({
+                  segments: [
+                    ...plan.segments,
+                    {
+                      lengthMeters: 1000,
+                      height: last ? last.height : plan.height,
+                    },
+                  ],
+                });
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {t("toolbar.routeAnimation.flightPlan.addStretch")}
+            </Button>
+            <NumberField
+              label={t("toolbar.routeAnimation.flightPlan.transition")}
+              value={plan.transitionMeters}
+              min={0}
+              max={FLIGHT_PLAN_MAX_DISTANCE_M}
+              step={50}
+              disabled={disabled}
+              onCommit={(v) => update({ transitionMeters: v })}
+            />
+            {/* With fewer than two points there is no path to cover. */}
+            {plan.segments.length > 0 && plan.points.length >= 2 && (
+              <p className="text-xs text-muted-foreground">
+                {t("toolbar.routeAnimation.flightPlan.coverage", {
+                  covered:
+                    Math.min(
+                      plan.segments.reduce((sum, s) => sum + s.lengthMeters, 0),
+                      planLengthMeters(plan),
+                    ) / 1000,
+                  totalKm: planLengthMeters(plan) / 1000,
+                })}
+              </p>
+            )}
+          </div>
+
+          {groundMissing && (
+            <p className="text-xs text-muted-foreground">
+              {t("toolbar.routeAnimation.flightPlan.noTerrain")}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface NumberFieldProps {
+  label: string;
+  value: number;
+  min: number;
+  /** Largest value the plan keeps; a bigger entry is saved as this. */
+  max: number;
+  step: number;
+  /** Reject zero: a stretch of no length would vanish from the plan. */
+  positive?: boolean;
+  disabled?: boolean;
+  onCommit: (value: number) => void;
+}
+
+/**
+ * A labelled number input that keeps what is typed and saves it on blur or
+ * Enter, never per keystroke (each save re-samples the terrain along the plan).
+ * An empty, invalid or out-of-range entry falls back to the saved value.
+ */
+function NumberField({
+  label,
+  value,
+  min,
+  max,
+  step,
+  positive,
+  disabled,
+  onCommit,
+}: NumberFieldProps) {
+  const id = useId();
+  const [draft, setDraft] = useState(String(value));
+  const [seen, setSeen] = useState(value);
+  // Follow a value changed from outside (a project load, an undo).
+  if (seen !== value) {
+    setSeen(value);
+    setDraft(String(value));
+  }
+  const commit = () => {
+    const next = draft.trim() === "" ? Number.NaN : Number(draft);
+    if (!Number.isFinite(next) || next < min || (positive && next <= 0)) {
+      setDraft(String(value));
+      return;
+    }
+    // The plan clamps too, but then the saved value may not change and the
+    // field would keep showing what was typed.
+    const clamped = Math.min(next, max);
+    setDraft(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+  return (
+    <div className="min-w-0 flex-1 space-y-1">
+      <label htmlFor={id} className="block text-xs text-muted-foreground">
+        {label}
+      </label>
+      <Input
+        id={id}
+        type="number"
+        inputMode="decimal"
+        className="h-8 text-xs"
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        disabled={disabled}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) commit();
+        }}
+      />
+    </div>
+  );
+}
+
+interface AircraftOptionsProps {
+  aircraft: RouteAircraftChoice;
+  modelUrl: string;
+  modelScale: number;
+  modelBank: boolean;
+  modelHeadingOffset: number;
+  /** True once the user has set the speed themselves; the aircraft defaults then stay out of the way. */
+  speedByHand: RefObject<boolean>;
+  disabled: boolean;
+}
+
+/**
+ * The inset box under the Marker picker for the 3D aircraft marker. Keeps the
+ * link as typed in local state and saves it on blur, Enter or paste, never per
+ * keystroke (each save would fetch a partial address). The settings only ever
+ * hold a link the engine can load, so the typed text would otherwise vanish
+ * while an error is being shown.
+ */
+function AircraftOptions({
+  aircraft,
+  modelUrl,
+  modelScale,
+  modelBank,
+  modelHeadingOffset,
+  speedByHand,
+  disabled,
+}: AircraftOptionsProps) {
+  const { t } = useTranslation();
+  const urlId = useId();
+  const noseId = useId();
+  const [draft, setDraft] = useState(modelUrl);
+  const [touched, setTouched] = useState(false);
+  const pasted = useRef(false);
+  const committedUrl = useRef(modelUrl);
+
+  // Follow a link changed from outside (e.g. project restore), even over an
+  // unsavable draft, while keeping own invalid commits visible for editing.
+  useEffect(() => {
+    if (modelUrl === committedUrl.current) return;
+    committedUrl.current = modelUrl;
+    setDraft(modelUrl);
+    setTouched(false);
+  }, [modelUrl]);
+
+  /** Save the draft: a usable link as typed, anything else as "" (the drone is drawn). */
+  const commitUrl = (value: string) => {
+    const next = isSavableModelUrl(value) ? value.trim() : "";
+    committedUrl.current = next;
+    if (next !== modelUrl) setRouteAnimationSettings({ modelUrl: next });
+  };
+
+  const custom = aircraft === "custom";
+  const [sizeMin, sizeMax] = custom ? CUSTOM_SIZE_RANGE : BUILTIN_SIZE_RANGE;
+  const logMin = Math.log10(sizeMin);
+  const logMax = Math.log10(sizeMax);
+  const sliderValue = clamp(
+    Math.log10(Math.max(modelScale, ROUTE_MODEL_SCALE_MIN)),
+    logMin,
+    logMax,
+  );
+  // A bad scheme is flagged at once; a half-typed http(s) link only after blur or Enter.
+  const urlInvalid =
+    !isSavableModelUrl(draft) &&
+    (touched || (HAS_SCHEME.test(draft) && !isAllowedRouteModelUrl(draft)));
+
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2">
+      <div
+        role="group"
+        aria-label={t("toolbar.routeAnimation.aircraft")}
+        className="flex flex-wrap items-center gap-1.5"
+      >
+        {AIRCRAFT_OPTIONS.map(({ value, Icon, labelKey }) => (
+          <ToggleChip
+            key={value}
+            active={aircraft === value}
+            icon={<Icon className="h-3.5 w-3.5" />}
+            label={t(labelKey)}
+            disabled={disabled}
+            onClick={() => {
+              // Built-in sizes are 0.25x to 4x and a custom size is a multiplier of the
+              // model's own size, so moving between the two starts again at 1x.
+              const patch: Partial<RouteAnimationSettings> =
+                (value === "custom") !== (aircraft === "custom")
+                  ? { aircraft: value, modelScale: 1 }
+                  : { aircraft: value };
+              // A built-in aircraft brings its usual speed, unless the user chose one.
+              if (value !== "custom" && !speedByHand.current) {
+                patch.speedMps = AIRCRAFT_DEFAULT_SPEED_MPS[value];
+              }
+              setRouteAnimationSettings(patch);
+            }}
+          />
+        ))}
+      </div>
+      <SliderRow
+        label={t("toolbar.routeAnimation.modelSize")}
+        min={logMin}
+        max={logMax}
+        step={SIZE_SLIDER_STEP}
+        value={sliderValue}
+        disabled={disabled}
+        format={() => {
+          const displayed = custom
+            ? clamp(modelScale, ROUTE_MODEL_SCALE_MIN, ROUTE_MODEL_SCALE_MAX)
+            : clamp(modelScale, sizeMin, sizeMax);
+          return `${Number(displayed.toPrecision(3))}×`;
+        }}
+        onChange={(position) => setRouteAnimationSettings({ modelScale: sizeFromSlider(position) })}
+      />
+      <ToggleChip
+        active={modelBank}
+        icon={<Rotate3d className="h-3.5 w-3.5" />}
+        label={t("toolbar.routeAnimation.modelBank")}
+        disabled={disabled}
+        onClick={() => setRouteAnimationSettings({ modelBank: !modelBank })}
+      />
+      {custom && (
+        <div className="space-y-1">
+          <label htmlFor={urlId} className="text-xs text-muted-foreground">
+            {t("toolbar.routeAnimation.modelUrl")}
+          </label>
+          <Input
+            id={urlId}
+            type="url"
+            inputMode="url"
+            className="h-8 text-xs"
+            placeholder="https://"
+            value={draft}
+            disabled={disabled}
+            aria-invalid={urlInvalid}
+            aria-describedby={`${urlId}-help${urlInvalid ? ` ${urlId}-error` : ""}`}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              setTouched(false);
+              // A pasted link is complete, so it is saved at once; typing waits for blur or Enter.
+              const fromPaste =
+                pasted.current ||
+                (e.nativeEvent as InputEvent | undefined)?.inputType === "insertFromPaste";
+              pasted.current = false;
+              if (fromPaste) {
+                setTouched(true);
+                commitUrl(next);
+              }
+            }}
+            onPaste={() => {
+              pasted.current = true;
+              // Clear on the next microtask if the paste didn't change the value so
+              // the next keystroke isn't treated as a paste.
+              queueMicrotask(() => {
+                pasted.current = false;
+              });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                setTouched(true);
+                commitUrl(draft);
+              }
+            }}
+            onBlur={() => {
+              setTouched(true);
+              commitUrl(draft);
+            }}
+          />
+          <p id={`${urlId}-help`} className="text-xs text-muted-foreground">
+            {t("toolbar.routeAnimation.modelUrlHelp")}
+          </p>
+          {urlInvalid && (
+            <p id={`${urlId}-error`} role="alert" className="text-xs text-destructive">
+              {t("toolbar.routeAnimation.modelUrlInvalid")}
+            </p>
+          )}
+        </div>
+      )}
+      {custom && (
+        <div className="space-y-1">
+          <label htmlFor={noseId} className="text-xs text-muted-foreground">
+            {t("toolbar.routeAnimation.modelNose")}
+          </label>
+          <Select
+            id={noseId}
+            value={String(noseDirectionOf(modelHeadingOffset))}
+            disabled={disabled}
+            onChange={(e) => {
+              // The setting holds -180..180, so 270 degrees is stored as -90.
+              const degrees = Number(e.target.value);
+              setRouteAnimationSettings({
+                modelHeadingOffset: degrees > 180 ? degrees - 360 : degrees,
+              });
+            }}
+          >
+            {NOSE_DIRECTIONS.map((degrees) => (
+              <option key={degrees} value={degrees}>
+                {`${degrees}°`}
+              </option>
+            ))}
+          </Select>
+        </div>
+      )}
     </div>
   );
 }

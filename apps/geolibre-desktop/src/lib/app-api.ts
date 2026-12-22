@@ -1,5 +1,5 @@
 /**
- * The host side of the public plugin API: the {@link GeoLibreAppAPI} object
+ * The host side of the public plugin API: the `GeoLibreAppAPI` object
  * handed to every plugin's `activate`/`deactivate`/state hooks.
  *
  * Everything the API reaches through the `@geolibre/plugins` and `@geolibre/map`
@@ -13,13 +13,16 @@
  */
 import type * as Proj4 from "proj4";
 import {
+  assertImportedDocumentCopiesAvailable,
   clearExternalNativePaintBridge,
   setExternalNativePaintBridge,
+  rebaseImportedDocumentLayer,
   useAppStore,
   type AppState,
   explainS3ReadError,
   isCredentialedS3Url,
   resolveReadableUrl,
+  type ZarrLayerSelector,
 } from "@geolibre/core";
 import type { CesiumEngine, getPrimaryCesiumControlHost, MapEngine } from "@geolibre/map";
 import type * as GeoLibrePlugins from "@geolibre/plugins";
@@ -30,11 +33,13 @@ import type {
   GeoLibreControlPanelId,
   GeoLibreMeasureOptions,
   GeoLibreMinimapOptions,
+  GeoLibrePMTilesLayerOptions,
   GeoLibreDeckGL,
   GeoLibreDownloadFolder,
   GeoLibreEditSessionChange,
   GeoLibreExternalNativeLayerRegistration,
   GeoLibreFileDialogOptions,
+  GeoLibreIcebergLayerOptions,
   GeoLibrePointCloudLayerOptions,
   GeoLibreRasterWindowOptions,
   GeoLibreTileLayerOptions,
@@ -48,6 +53,7 @@ import type {
   TemporalLayerAdapter,
 } from "@geolibre/plugins";
 import { GEO_EDITOR_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
+import { PLUGIN_API_VERSION, PluginApiIncompatibleError } from "@geolibre/plugins/runtime";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readDir, readFile } from "@tauri-apps/plugin-fs";
@@ -74,6 +80,7 @@ import { isDesktopRuntime } from "./is-mobile";
 import { fetchNativeWithWebviewFallback } from "./native-fetch-fallback";
 import { fetchUrlBytes } from "./native-http";
 import { nativeWmsTileUrl } from "./native-wms-url";
+import { isNativeS3MediaUrl } from "./tauri-s3-media";
 import { openExternalLink } from "./open-external";
 import type { pluginCredentialHost } from "./plugin-credentials";
 import { createPluginLayerGroupActions } from "./plugin-layer-groups";
@@ -83,9 +90,12 @@ import { createPluginLayerStyleActions } from "./plugin-layer-style";
 import { createPluginLayerVisibilityActions } from "./plugin-layer-visibility";
 import { createPluginLocaleApi, type PluginLocaleI18n } from "./plugin-locale";
 import { createPluginMapCrsApi } from "./plugin-map-crs";
+import { registerPluginMapProtocol } from "./plugin-map-protocol";
 import { createPluginHttpSend, createPluginNativeFetch } from "./plugin-native-fetch";
 import { authorizeInPopup, getPluginOAuthRedirectUri } from "./plugin-oauth";
 import { openProjectFromUrlForPlugin } from "./plugin-open-project";
+import { addPluginIcebergLayer } from "./plugin-iceberg-layer";
+import { addPluginPMTilesLayer } from "./plugin-pmtiles-layer";
 import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
   clearLayerRequestHeaders,
@@ -168,6 +178,28 @@ export interface AppApiHost extends Pick<
   | "addLidarLayerFromUrl"
   | "addLidarLayerFromBytes"
 > {
+  /** The Time Slider calls behind the plugin API's timeline methods. */
+  getTimelineState: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["getTimelineState"]>;
+  /** Takes the owner plugin id as a trailing argument, which the plugin manager's scope injects. */
+  onTimelineChange: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["onTimelineChange"]>;
+  setTimelineTime: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineTime"]>;
+  setTimelinePlaying: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelinePlaying"]>;
+  /** Take the owner plugin id as a trailing argument, which the plugin manager's scope injects. */
+  setTimelineRange: (
+    range: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineRange"]>>[0],
+    ownerPluginId?: string,
+  ) => boolean;
+  clearTimelineRange: (ownerPluginId?: string) => boolean;
+  setTimelineGranularity: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineGranularity"]>;
+  /**
+   * Sets one plugin's layers on the shared interleaved deck.gl overlay (see
+   * `plugins/shared-deck-overlay`), creating the overlay through `app` on first use.
+   */
+  setPluginDeckLayers: (
+    app: GeoLibrePlugins.GeoLibreAppAPI,
+    ownerPluginId: string,
+    layers: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"]>>[0],
+  ) => void;
   /** Metadata needed to decide whether the edit session supports the engine. */
   maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
@@ -262,7 +294,7 @@ function activeMapTool(
 }
 
 /**
- * Builds the {@link GeoLibreAppAPI} object handed to plugins.
+ * Builds the `GeoLibreAppAPI` object handed to plugins.
  *
  * Each call returns a fresh object; members read the store and the map engine
  * lazily (`mapControllerRef.current` is dereferenced per call), so an API built
@@ -283,6 +315,7 @@ export function createAppAPI(
   // itself (e.g. addCogLayer -> addRasterToMap) can pass `api`. Only read
   // when those methods are called, which is always after assignment.
   const api = {
+    getPluginApiVersion: () => PLUGIN_API_VERSION,
     setUrlParameters: setPluginUrlParameters,
     setBasemap: (url: string) => {
       const state = useAppStore.getState();
@@ -404,6 +437,8 @@ export function createAppAPI(
       ),
     addVectorTileLayer: (name: string, url: string, options: GeoLibreVectorTileLayerOptions) =>
       addPluginVectorTileLayer(name, url, options),
+    addPMTilesLayer: (name: string, url: string, options?: GeoLibrePMTilesLayerOptions) =>
+      addPluginPMTilesLayer(name, url, options),
     setLayerRequestHeaders: (layerId: string, headers: Record<string, string> | null) =>
       setPluginLayerRequestHeaders(layerId, headers),
     setUrlRequestHeaders: (urlPrefix: string, headers: Record<string, string> | null) =>
@@ -537,9 +572,10 @@ export function createAppAPI(
           ? { spatialDimensions: options.spatialDimensions }
           : {}),
         ...(options?.headers !== undefined ? { headers: options.headers } : {}),
+        ...(options?.icechunk !== undefined ? { icechunk: options.icechunk } : {}),
         beforeLayerId: options?.beforeLayerId ?? null,
       }),
-    setZarrLayerSelector: (layerId: string, selector: Record<string, number | string>) =>
+    setZarrLayerSelector: (layerId: string, selector: ZarrLayerSelector) =>
       host.setZarrLayerSelector(layerId, selector),
     // Click-to-value and region statistics on a natively rendered cube: the
     // renderer owns the grid, so it reprojects the WGS84 geometry and masks fill
@@ -628,10 +664,20 @@ export function createAppAPI(
       source: string | File | ArrayBuffer | Uint8Array,
       options?: GeoLibrePointCloudLayerOptions,
     ) => addPluginPointCloudLayer(api, host, source, options),
+    addIcebergLayer: (url: string, options?: GeoLibreIcebergLayerOptions) =>
+      addPluginIcebergLayer(mapControllerRef, url, options),
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
     readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
-      const activated = await manager.activate(pluginId, api);
+      let activated: boolean;
+      try {
+        activated = await manager.activate(pluginId, api);
+      } catch (error) {
+        if (error instanceof PluginApiIncompatibleError) {
+          return false;
+        }
+        throw error;
+      }
       if (!activated || !manager.isActive(pluginId)) return false;
       return state === undefined ? true : manager.applyPluginState(pluginId, api, state);
     },
@@ -652,6 +698,18 @@ export function createAppAPI(
       host.persistProjectPluginState(before);
       return !manager.isActive(pluginId);
     },
+    getTimelineState: host.getTimelineState,
+    onTimelineChange: host.onTimelineChange,
+    setTimelineTime: host.setTimelineTime,
+    setTimelinePlaying: host.setTimelinePlaying,
+    setTimelineRange: host.setTimelineRange,
+    clearTimelineRange: host.clearTimelineRange,
+    setTimelineGranularity: host.setTimelineGranularity,
+    // The host's concrete impl takes the owner id as a trailing argument, which
+    // the plugin manager's per-plugin scope injects (see scopeAppToPlugin).
+    setDeckLayers: ((layers, ownerPluginId?: string) => {
+      if (ownerPluginId) host.setPluginDeckLayers(api, ownerPluginId, layers);
+    }) as GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"],
     queryOvertureFeatures: host.queryOvertureFeatures,
     ...createPluginLayerGroupActions(),
     ...createPluginLayerStyleActions(),
@@ -664,6 +722,7 @@ export function createAppAPI(
     },
     getViewBounds: () => mapControllerRef?.current?.getViewBounds() ?? null,
     getMap: () => mapControllerRef?.current?.getMap() ?? null,
+    registerMapProtocol: registerPluginMapProtocol,
     readRasterWindow: (layerId: string, options: GeoLibreRasterWindowOptions) =>
       host.readRasterWindow(layerId, options),
     getMapRenderer: () => useAppStore.getState().primaryRenderer,
@@ -768,6 +827,13 @@ export function createAppAPI(
         // await a single download, so an unbounded fetch would hold all of them
         // pending, which is why each attempt is bounded at all.
         const budget = () => AbortSignal.timeout(VECTOR_DOWNLOAD_TIMEOUT_SECS * 1000);
+        if (isNativeS3MediaUrl(url)) {
+          const response = await fetch(url, { signal: budget() });
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status} ${response.statusText}`);
+          }
+          return new File([await response.blob()], name);
+        }
         if (isTauriRuntime()) {
           try {
             const bytes = await fetchUrlBytes(url, {
@@ -914,7 +980,9 @@ export function createAppAPI(
     registerExternalNativeLayer: (registration: GeoLibreExternalNativeLayerRegistration) => {
       const state = useAppStore.getState();
       const existing = state.layers.find((layer) => layer.id === registration.id);
-      const layer = createExternalNativeStoreLayer(registration, existing);
+      const incoming = createExternalNativeStoreLayer(registration, existing);
+      assertImportedDocumentCopiesAvailable([incoming], state.nativeDocumentCopyError);
+      const layer = rebaseImportedDocumentLayer(incoming, state.nativeDocumentCopyRoot);
       // A re-registration that omits paintBridge drops the previous one, so the
       // plugin owns the bridge the same way it owns `style`/`source`. Set it
       // before the store write so the first sync already sees it.
@@ -1061,8 +1129,10 @@ export function createAppAPI(
     ...createPluginLocaleApi(host.i18n),
     credentials: host.credentials,
     getOAuthRedirectUri: () => getPluginOAuthRedirectUri(),
-    authorizeInPopup: (authorizationUrl: string, options?: { timeoutMs?: number }) =>
-      authorizeInPopup(authorizationUrl, options),
+    authorizeInPopup: (
+      authorizationUrl: string,
+      options?: { timeoutMs?: number; issuer?: string },
+    ) => authorizeInPopup(authorizationUrl, options),
     registerAssistantTool: host.registerAssistantTool,
     registerAssistantToolSpec: host.registerAssistantToolSpec,
     registerAssistantGuidance: host.registerAssistantGuidance,

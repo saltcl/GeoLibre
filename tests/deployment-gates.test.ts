@@ -62,11 +62,13 @@ describe("commandCapability", () => {
       ["project.save-as", "project.saveAs"],
       ["project.save-layer-edits", "project.saveLayerEdits"],
       ["project.export-geojson-zip", "project.exportGeojsonZip"],
+      ["project.export-feature-images", "project.exportFeatureImages"],
       ["project.open-file", "project.openFrom"],
       ["project.open-url", "project.openFrom"],
       ["project.share", "project.share"],
       ["project.collaborate", "project.collaborate"],
       ["project.print-layout", "project.printLayout"],
+      ["project.offline-data-package", "project.offlineDataPackage"],
     ] as const) {
       assert.equal(
         commandCapability(commandId),
@@ -144,9 +146,11 @@ describe("projectMenuItemCapability", () => {
     for (const id of [
       "project.share",
       "project.exportHtml",
+      "project.exportLightweightHtml",
       "project.exportLayerStyles",
       "project.exportLayers",
       "project.exportGeojsonZip",
+      "project.exportFeatureImages",
       "project.print",
       "project.printLayout",
       "project.offlineRegion",

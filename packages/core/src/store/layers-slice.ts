@@ -22,9 +22,13 @@ import {
 import { matchLayerStyleEntry, type LayerStyleFileEntry } from "../layer-style-file";
 import { applyJoinsToLayer, cascadeLayerJoinRefresh } from "../joins";
 import { normalizeLayerDescriptiveMetadata } from "../layer-descriptive-metadata";
+import {
+  assertImportedDocumentCopiesAvailable,
+  rebaseImportedDocumentLayer,
+} from "../imported-document-paths";
 import { withRasterSourceDefaults } from "../raster-source-defaults";
 import { scrubPrintLayoutForRemovedLayers } from "../print-layout-config";
-import { identifyStateWithoutLayers } from "./session-slice";
+import { comparePinWithoutLayers, identifyStateWithoutLayers } from "./session-slice";
 import {
   DEFAULT_LAYER_STYLE,
   shouldUseTiledRendering,
@@ -39,14 +43,26 @@ import {
   type LayerQuickFilter,
   type LayerStyle,
   type LevelFilterMode,
+  type LayerDerivation,
   type LayerVirtualField,
 } from "../types";
-import { featureCollectionToGeoArrow, type GeoArrowBatch } from "../geoarrow";
+import {
+  featureCollectionToGeoArrow,
+  hasMixedCoordinateDimensions,
+  type GeoArrowBatch,
+} from "../geoarrow";
+import { hasGeoJsonForeignMembers } from "../vector-diff";
+import {
+  geoArrowGeometryFamily,
+  getVectorDataset,
+  registerVectorDataset,
+} from "../vector-dataset-store";
 import { sameLevelLink, selectLevel } from "../level-filter";
 import { resolveLayerTileAddress } from "../tile-address";
 import { hasSimpleStyleProperties } from "../vector-color";
 import {
   cascadeJoinRefreshForRemoved,
+  scrubOverviewMapLayerRefs,
   scrubSecondaryPaneLayerVisibility,
   scrubStorymapLayerRefs,
   scrubAttributeTableDrafts,
@@ -54,7 +70,7 @@ import {
 import type { SliceCreator } from "./types";
 
 /**
- * The layer types {@link AppState.addTileLayer} accepts. Each renders through
+ * The layer types `AppState.addTileLayer` accepts. Each renders through
  * the raster tile path, which is why the layer's `source.type` is always
  * `"raster"`.
  */
@@ -212,7 +228,34 @@ export interface LayersSlice {
     geojson: FeatureCollection,
     sourcePath?: string,
     beforeLayerId?: string | null,
-    extra?: { geoarrow?: GeoArrowBatch; metadata?: Record<string, unknown> },
+    extra?: {
+      geoarrow?: GeoArrowBatch;
+      datasetId?: string;
+      /**
+       * When true and a `datasetId` handle is available (supplied or auto-packed),
+       * keep the bulk `geojson` out of Zustand so consumers materialize lazily.
+       */
+      deferGeojson?: boolean;
+      metadata?: Record<string, unknown>;
+      derivation?: LayerDerivation;
+      style?: Partial<LayerStyle>;
+    },
+  ) => string;
+  /**
+   * Add a local vector layer backed purely by an out-of-store {@link GeoArrowBatch}
+   * handle (`datasetId`), keeping bulk geometry and attributes completely out of
+   * Zustand until an editing or export consumer lazily materializes GeoJSON.
+   */
+  addGeoArrowLayer: (
+    name: string,
+    datasetId: string,
+    sourcePath?: string,
+    beforeLayerId?: string | null,
+    extra?: {
+      metadata?: Record<string, unknown>;
+      derivation?: LayerDerivation;
+      style?: Partial<LayerStyle>;
+    },
   ) => string;
   /**
    * Add a georeferenced image overlay (a MapLibre `image` source rendered as a
@@ -265,7 +308,10 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
 
   addLayer: (inputLayer, beforeLayerId = null, options) =>
     set((s) => {
-      let layer = withRasterSourceDefaults(inputLayer);
+      assertImportedDocumentCopiesAvailable([inputLayer], s.nativeDocumentCopyError);
+      let layer = withRasterSourceDefaults(
+        rebaseImportedDocumentLayer(inputLayer, s.nativeDocumentCopyRoot),
+      );
       const layers = [...s.layers];
       // Plugin source identifiers (for example pmtiles://) are not local files.
       const { sourcePath } = layer;
@@ -312,6 +358,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
         id,
       ),
       secondaryMapViews: scrubSecondaryPaneLayerVisibility(s.secondaryMapViews, id),
+      overviewMap: scrubOverviewMapLayerRefs(s.overviewMap, id),
       // Drop storymap chapter enter/exit opacity rows that pointed at the
       // removed layer so they do not keep a dangling id across save/reload.
       storymap: scrubStorymapLayerRefs(s.storymap, id),
@@ -328,6 +375,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       selectedFeatureId: s.selectedLayerId === id ? null : s.selectedFeatureId,
       selectedFeatureIds: s.selectedLayerId === id ? [] : s.selectedFeatureIds,
       ...identifyStateWithoutLayers(s, new Set([id])),
+      comparePin: comparePinWithoutLayers(s, new Set([id])),
       ui: {
         ...s.ui,
         attributeTableDrafts: scrubAttributeTableDrafts(s.ui.attributeTableDrafts, id),
@@ -337,6 +385,8 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
           s.ui.selectByLocationLayerId === id ? null : s.ui.selectByLocationLayerId,
         loadEditorFeaturesLayerId:
           s.ui.loadEditorFeaturesLayerId === id ? null : s.ui.loadEditorFeaturesLayerId,
+        perFeatureExportLayerId:
+          s.ui.perFeatureExportLayerId === id ? null : s.ui.perFeatureExportLayerId,
       },
       isDirty: true,
     })),
@@ -345,9 +395,11 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
     set((s) => {
       let layers = s.layers.map((l) => {
         if (l.id !== id) return l;
-        const updated = { ...l, ...patch };
-        // If a patch explicitly replaces geojson but does not explicitly supply geoarrow,
-        // clear the existing GeoArrow batch to avoid retaining stale geometry.
+        const merged = { ...l, ...patch };
+        assertImportedDocumentCopiesAvailable([merged], s.nativeDocumentCopyError);
+        const updated = rebaseImportedDocumentLayer(merged, s.nativeDocumentCopyRoot);
+        // If a patch explicitly replaces geojson without supplying a replacement
+        // binary batch or dataset handle, clear both to avoid stale geometry.
         if (patch.geojson !== undefined && !("geoarrow" in patch)) {
           delete updated.geoarrow;
         } else if ("geoarrow" in patch) {
@@ -355,6 +407,15 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
             delete updated.geoarrow;
           } else {
             updated.geoarrow = patch.geoarrow;
+          }
+        }
+        if (patch.geojson !== undefined && !("datasetId" in patch)) {
+          delete updated.datasetId;
+        } else if ("datasetId" in patch) {
+          if (patch.datasetId === null || patch.datasetId === undefined) {
+            delete updated.datasetId;
+          } else {
+            updated.datasetId = patch.datasetId;
           }
         }
         return updated;
@@ -600,16 +661,29 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
 
   addGeoJsonLayer: (name, geojson, sourcePath, beforeLayerId = null, extra) => {
     const id = uuidv4();
-    // GeoJSON remains authoritative for editing. The optional batch adds
-    // coordinate storage; it does not reduce the memory held by this layer.
-    let geoarrow = extra?.geoarrow;
-    if (!geoarrow && shouldUseTiledRendering(geojson)) {
+    // Large layers automatically pack into a columnar GeoArrowBatch held in the
+    // out-of-store registry so Zustand and undo snapshots hold only a lightweight
+    // `datasetId` handle. Callers that explicitly pass `extra.geoarrow` keep it
+    // inline for backward compatibility.
+    const geoarrow = extra?.geoarrow;
+    let datasetId = extra?.datasetId;
+    if (!geoarrow && !datasetId && shouldUseTiledRendering(geojson)) {
       try {
-        geoarrow = featureCollectionToGeoArrow(geojson) ?? undefined;
+        const batch = featureCollectionToGeoArrow(geojson, { columnar: true });
+        if (batch) {
+          datasetId = registerVectorDataset(batch);
+        }
       } catch (err) {
         console.warn("[GeoLibre] GeoArrow batch conversion failed; falling back to GeoJSON", err);
       }
     }
+    const deferGeojson = Boolean(
+      extra?.deferGeojson &&
+      datasetId &&
+      !geoarrow &&
+      !hasMixedCoordinateDimensions(geojson) &&
+      !hasGeoJsonForeignMembers(geojson),
+    );
     const layer: GeoLibreLayer = {
       id,
       name,
@@ -624,11 +698,41 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
         layers: get().layers,
         overrides: {
           simpleStyleEnabled: hasSimpleStyleProperties(geojson),
+          ...extra?.style,
         },
       }),
       metadata: { ...extra?.metadata },
-      geojson,
+      ...(!deferGeojson ? { geojson } : {}),
       ...(geoarrow ? { geoarrow } : {}),
+      ...(datasetId ? { datasetId } : {}),
+      ...(extra?.derivation ? { derivation: extra.derivation } : {}),
+      sourcePath,
+    };
+    get().addLayer(layer, beforeLayerId);
+    return id;
+  },
+
+  addGeoArrowLayer: (name, datasetId, sourcePath, beforeLayerId = null, extra) => {
+    const id = uuidv4();
+    const batch = getVectorDataset(datasetId);
+    const geometry = batch ? geoArrowGeometryFamily(batch.geometryType) : undefined;
+    const layer: GeoLibreLayer = {
+      id,
+      name,
+      type: "geojson",
+      source: { type: "geojson" },
+      visible: true,
+      opacity: 1,
+      style: initialLayerStyle({
+        geometry,
+        layers: get().layers,
+      }),
+      metadata: {
+        ...(geometry ? { geometryType: geometry } : {}),
+        ...extra?.metadata,
+      },
+      datasetId,
+      ...(extra?.derivation ? { derivation: extra.derivation } : {}),
       sourcePath,
     };
     get().addLayer(layer, beforeLayerId);

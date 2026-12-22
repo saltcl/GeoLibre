@@ -8,6 +8,7 @@
 import { migrateMapboxTokenSettings } from "../../../lib/mapbox-token-settings";
 import {
   DEFAULT_PROJECT_PREFERENCES,
+  normalizeCrsTransformAccuracyThreshold,
   normalizeGeoEditorSettings,
   normalizeGeocodingLocator,
   normalizeGeocodingProviderId,
@@ -19,6 +20,7 @@ import type { TFunction } from "i18next";
 import type {
   DesktopSettings,
   DesktopLayoutSettings,
+  QuickAnalysisDemSettings,
   UiProfileSettings,
   UpdateSettings,
   StartupSettings,
@@ -61,6 +63,7 @@ export interface DraftDesktopSettings {
   uiProfile: UiProfileSettings;
   updates: UpdateSettings;
   startup: StartupSettings;
+  quickAnalysisDem: QuickAnalysisDemSettings;
 }
 
 /**
@@ -200,6 +203,7 @@ export function cloneDesktopSettings(
     },
     updates: { ...settings.updates },
     startup: { ...settings.startup, center: [...settings.startup.center] },
+    quickAnalysisDem: { ...settings.quickAnalysisDem },
   };
 }
 
@@ -267,6 +271,7 @@ export function roundCoordinate(value: number): number {
 export function normalizePreferences(preferences: ProjectPreferences): ProjectPreferences {
   const minZoom = clamp(preferences.map.minZoom, 0, 24);
   const maxZoom = Math.max(minZoom, clamp(preferences.map.maxZoom, 0, 24));
+  const relationField = preferences.map.offscreenFeatureRelationField?.trim() || undefined;
   return {
     map: {
       ...preferences.map,
@@ -277,6 +282,11 @@ export function normalizePreferences(preferences: ProjectPreferences): ProjectPr
       minZoom,
       maxZoom,
       maxPitch: clamp(preferences.map.maxPitch, 0, 85),
+      offscreenFeatureArrows: Boolean(preferences.map.offscreenFeatureArrows),
+      offscreenFeatureRelationField: relationField,
+      crsTransformAccuracyThresholdMeters: normalizeCrsTransformAccuracyThreshold(
+        preferences.map.crsTransformAccuracyThresholdMeters,
+      ),
     },
     environmentVariables: preferences.environmentVariables
       .map((variable) => ({
@@ -312,6 +322,7 @@ export function normalizeGeocodingPreferences(
   return {
     providerId,
     apiKeys,
+    ...(geocoding.localOnly === true ? { localOnly: true } : {}),
     forwardEndpoint: geocoding.forwardEndpoint?.trim() || undefined,
     reverseEndpoint: geocoding.reverseEndpoint?.trim() || undefined,
     email: geocoding.email?.trim() || undefined,

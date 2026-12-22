@@ -12,7 +12,7 @@ import {
 import { openPlanetaryComputerPanel } from "@geolibre/plugins/maplibre-planetary-computer";
 import { Button, cn } from "@geolibre/ui";
 import { Map, Moon, Sun } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useConsentGatedActions } from "../../hooks/useConsentGatedActions";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
@@ -33,12 +33,19 @@ import { usePaletteCommands } from "../../hooks/toolbar/usePaletteCommands";
 import { openSimplifyInterface, useToolbarCommands } from "../../hooks/toolbar/useToolbarCommands";
 import { useToolbarDialogs } from "../../hooks/toolbar/useToolbarDialogs";
 import { resolveAppName } from "../../lib/app-name";
-import { IS_MAS_BUILD } from "../../lib/build-flags";
+import { useDeploymentPolicyRevision } from "../../hooks/useDeploymentPolicy";
+import { IS_MAS_BUILD, NO_EXTERNAL_CDN } from "../../lib/build-flags";
 import { googleEarthUrl, googleMapsUrl } from "../../lib/external-map-links";
 import { isMobile } from "../../lib/is-mobile";
 import { resolveShareHost } from "../../lib/share-geolibre";
 import { isTauri } from "../../lib/tauri-io";
 import { MENU_MANAGED_PLUGIN_IDS, isMenuVisible, isPluginVisible } from "../../lib/ui-profile";
+import { AddDataHubDialog, type AddLocalFilePathHandler } from "./AddDataHubDialog";
+import {
+  OPEN_COMMAND_PALETTE_EVENT,
+  OPEN_PROJECT_GALLERY_EVENT,
+  TOGGLE_MEASURE_EVENT,
+} from "./add-data/open-add-data";
 import { SettingsDialog } from "./SettingsDialog";
 import type { MobileNavTabId } from "./mobile/MobileBottomNav";
 import { MobileToolbarChrome } from "./mobile/MobileToolbarChrome";
@@ -50,7 +57,14 @@ import { HelpMenu } from "./toolbar/HelpMenu";
 import { ImageControlDialog } from "./toolbar/ImageControlDialog";
 import { PluginsMenu } from "./toolbar/PluginsMenu";
 import { PluginToolbarMenus } from "./toolbar/PluginToolbarMenus";
+import { WorkspaceModeSwitcher } from "./toolbar/WorkspaceModeSwitcher";
 import { ProcessingMenu } from "./toolbar/ProcessingMenu";
+import {
+  canOpenLocalProjectInNewWindow,
+  canOpenNewProjectWindow,
+  openNewProjectWindow,
+  openProjectInNewWindow,
+} from "../../lib/project-window";
 import { ProjectMenu } from "./toolbar/ProjectMenu";
 import { ProjectNameField } from "./toolbar/ProjectNameField";
 import { ToolbarDialogsHost } from "./toolbar/ToolbarDialogsHost";
@@ -64,7 +78,6 @@ import { handleMenubarKeyDown } from "./toolbar/menubarKeyboard";
 
 interface TopToolbarProps {
   compact?: boolean;
-  diagnosticsErrorCount: number;
   mapControllerRef: React.RefObject<MapEngine | null>;
   mapReadyGeneration: number;
   showLabels?: boolean;
@@ -82,8 +95,11 @@ interface TopToolbarProps {
   // Opens the Offline Basemap Extract panel, mounted in DesktopShell over the
   // map so it can stay non-modal (the map is interactive for drawing a bbox).
   onOpenBasemapExtract: () => void;
+  onOpenOfflineDataPackage?: () => void;
   /** Activates the map tool for placing an anchored review comment. */
   onAddComment: () => void;
+  /** Desktop local/network file loader forwarded to the Add Data Hub's Quick Data entries. */
+  onAddFilePath?: AddLocalFilePathHandler;
   viewer?: boolean;
   /** Render compact MobileTopBar + mobile quick sheets instead of the desktop menubar. */
   mobileShell?: boolean;
@@ -97,7 +113,6 @@ interface TopToolbarProps {
 
 export function TopToolbar({
   compact = false,
-  diagnosticsErrorCount,
   mapControllerRef,
   mapReadyGeneration,
   showLabels = true,
@@ -109,7 +124,9 @@ export function TopToolbar({
   onOpenProjectHistory,
   onToggleThemeMode,
   onOpenBasemapExtract,
+  onOpenOfflineDataPackage,
   onAddComment,
+  onAddFilePath,
   viewer = false,
   mobileShell = false,
   activeMobileTab = null,
@@ -134,6 +151,9 @@ export function TopToolbar({
   const setLoadEditorFeaturesOpen = useAppStore((s) => s.setLoadEditorFeaturesOpen);
   const loadEditorFeaturesOpen = useAppStore((s) => s.ui.loadEditorFeaturesOpen);
   const loadEditorFeaturesLayerId = useAppStore((s) => s.ui.loadEditorFeaturesLayerId);
+  const setPerFeatureExportOpen = useAppStore((s) => s.setPerFeatureExportOpen);
+  const perFeatureExportOpen = useAppStore((s) => s.ui.perFeatureExportOpen);
+  const perFeatureExportLayerId = useAppStore((s) => s.ui.perFeatureExportLayerId);
   const projectName = useAppStore((s) => s.projectName);
   const projectPath = useAppStore((s) => s.projectPath);
   const projectGeneration = useAppStore((s) => s.projectGeneration);
@@ -250,6 +270,7 @@ export function TopToolbar({
     toggleMapControl,
     onAddComment,
     onOpenDiagnostics,
+    onOpenOfflineDataPackage,
     onToggleThemeMode,
     viewer,
     addDataReady,
@@ -276,6 +297,8 @@ export function TopToolbar({
   // name from tauri.ios.conf.json, the home-screen icon, and the store listing),
   // so titling it "GeoLibre Desktop" there contradicts every other surface.
   // A deployment can replace either with its own name (GEOLIBRE_APP_NAME).
+  // Subscribe to deployment policy revisions so branding.appName updates live.
+  useDeploymentPolicyRevision();
   const appTitle = resolveAppName(isTauri() && !isMobile() ? "GeoLibre Desktop" : "GeoLibre");
   const renderToolbarLabel = (label: string) =>
     showLabels ? <span className="hidden sm:inline">{label}</span> : null;
@@ -286,27 +309,63 @@ export function TopToolbar({
     renderLabel: renderToolbarLabel,
   };
 
+  useEffect(() => {
+    if (viewer) return;
+    const onOpenPalette = () => dialogs.setCommandPaletteOpen(true);
+    const onOpenGallery = () => dialogs.openGalleryScope();
+    const onToggleMeasure = () => {
+      if (capabilities.measureTool || panels.measure.visible) {
+        panels.measure.toggle();
+      }
+    };
+    window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+    window.addEventListener(OPEN_PROJECT_GALLERY_EVENT, onOpenGallery);
+    window.addEventListener(TOGGLE_MEASURE_EVENT, onToggleMeasure);
+    return () => {
+      window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+      window.removeEventListener(OPEN_PROJECT_GALLERY_EVENT, onOpenGallery);
+      window.removeEventListener(TOGGLE_MEASURE_EVENT, onToggleMeasure);
+    };
+  }, [viewer, dialogs, capabilities.measureTool, panels.measure]);
+
   const sharedDialogs = (
-    <ToolbarDialogsHost
-      viewer={viewer}
-      appApi={appApi}
-      mapControllerRef={mapControllerRef}
-      mapReadyGeneration={mapReadyGeneration}
-      projectName={projectName}
-      projectGeneration={projectGeneration}
-      dialogs={dialogs}
-      addData={addData}
-      projectFiles={projectFiles}
-      consent={consent}
-      osmPbf={osmPbf}
-      tilePackage={tilePackage}
-      loadEditorFeaturesOpen={loadEditorFeaturesOpen}
-      loadEditorFeaturesLayerId={loadEditorFeaturesLayerId}
-      setLoadEditorFeaturesOpen={setLoadEditorFeaturesOpen}
-      allowedCommands={allowedCommands}
-      paletteCommands={paletteCommands}
-      onProjectCreated={handleNewProjectCreated}
-    />
+    <>
+      <ToolbarDialogsHost
+        viewer={viewer}
+        appApi={appApi}
+        mapControllerRef={mapControllerRef}
+        mapReadyGeneration={mapReadyGeneration}
+        projectName={projectName}
+        projectGeneration={projectGeneration}
+        dialogs={dialogs}
+        addData={addData}
+        projectFiles={projectFiles}
+        consent={consent}
+        osmPbf={osmPbf}
+        tilePackage={tilePackage}
+        loadEditorFeaturesOpen={loadEditorFeaturesOpen}
+        loadEditorFeaturesLayerId={loadEditorFeaturesLayerId}
+        setLoadEditorFeaturesOpen={setLoadEditorFeaturesOpen}
+        perFeatureExportOpen={perFeatureExportOpen}
+        perFeatureExportLayerId={perFeatureExportLayerId}
+        setPerFeatureExportOpen={setPerFeatureExportOpen}
+        allowedCommands={allowedCommands}
+        paletteCommands={paletteCommands}
+        onProjectCreated={handleNewProjectCreated}
+      />
+      <AddDataHubDialog
+        disabled={viewer || !addDataReady || !deploymentCapabilities.has("data:add")}
+        addLayer={addLayer}
+        onSelectAddDataKind={openAddDataKind}
+        onAddGltfModel={() => {
+          addData.setAddDataDeckVizKind("scenegraph");
+          openAddDataKind("deckgl-viz");
+        }}
+        onOpenOsmPbfDialog={() => osmPbf.setDialogOpen(true)}
+        onOpenTilePackageDialog={() => tilePackage.setDialogOpen(true)}
+        onAddFilePath={onAddFilePath}
+      />
+    </>
   );
 
   if (mobileShell) {
@@ -317,7 +376,6 @@ export function TopToolbar({
           viewer={viewer}
           addDataReady={addDataReady}
           themeMode={themeMode}
-          diagnosticsErrorCount={diagnosticsErrorCount}
           shareAvailable={shareAvailable}
           measureVisible={panels.measure.visible}
           measureSupported={capabilities.measureTool}
@@ -334,6 +392,7 @@ export function TopToolbar({
           projectFiles={projectFiles}
           onToggleThemeMode={onToggleThemeMode}
           onOpenBasemapExtract={onOpenBasemapExtract}
+          onOpenOfflineDataPackage={onOpenOfflineDataPackage}
           onAddComment={onAddComment}
           onOpenDiagnostics={onOpenDiagnostics}
           processingCommands={paletteCommands.processingCommands}
@@ -382,7 +441,11 @@ export function TopToolbar({
             collaborationEnabled={collaboration.enabled}
             shareHostStatus={shareHost.status}
             onNewProject={() => dialogs.setNewProjectDialogOpen(true)}
+            onNewWindow={canOpenNewProjectWindow() ? () => void openNewProjectWindow() : undefined}
             onOpenFromFile={() => void projectFiles.handleOpenFromFile()}
+            onOpenFromFileInNewWindow={
+              canOpenLocalProjectInNewWindow() ? () => void openProjectInNewWindow() : undefined
+            }
             onOpenFromUrl={() => projectFiles.setProjectUrlDialogOpen(true)}
             onOpenGallery={() => dialogs.setGalleryDialogOpen(true)}
             onImportQgisProject={() => void projectFiles.handleImportQgisProject()}
@@ -393,6 +456,11 @@ export function TopToolbar({
                 if (error) projectFiles.setActionError(error);
               });
             }}
+            onOpenRecentInNewWindow={
+              canOpenLocalProjectInNewWindow()
+                ? (path) => void openProjectInNewWindow(path)
+                : undefined
+            }
             onOpenHistory={onOpenProjectHistory}
             onSave={() => void projectFiles.handleSave()}
             onSaveAs={() => void projectFiles.handleSaveAs()}
@@ -401,12 +469,17 @@ export function TopToolbar({
             onSaveAsTemplate={() => projectFiles.handleSaveAsTemplate()}
             onShare={() => dialogs.setShareDialogOpen(true)}
             onExportHtml={() => void projectFiles.handleExportHtml()}
+            onExportLightweightHtml={
+              NO_EXTERNAL_CDN ? undefined : () => void projectFiles.handleExportLightweightHtml()
+            }
             onExportLayerStyles={() => void projectFiles.handleExportLayerStyles()}
             onExportLayers={() => void projectFiles.handleExportLayers()}
             onExportGeojsonZip={() => void projectFiles.handleExportGeojsonZip()}
+            onExportFeatureImages={() => setPerFeatureExportOpen(true)}
             onCollaborate={() => setCollaborateDialogOpen(true)}
             onPrintLayout={() => dialogs.setPrintLayoutOpen(true)}
             onOpenOfflineBasemap={onOpenBasemapExtract}
+            onOpenOfflineDataPackage={onOpenOfflineDataPackage}
           />
         )}
         {!viewer && isMenuVisible(uiProfile, "edit") && (
@@ -577,7 +650,6 @@ export function TopToolbar({
           <HelpMenu
             chrome={chrome}
             viewer={viewer}
-            diagnosticsErrorCount={diagnosticsErrorCount}
             onOpenCommandPalette={() => dialogs.setCommandPaletteOpen(true)}
             onOpenShortcuts={() => dialogs.setShortcutsOpen(true)}
             // Only where the Settings dialog is mounted to answer the request.
@@ -600,6 +672,9 @@ export function TopToolbar({
           <PluginToolbarMenus chrome={chrome} placement="external" />
         ) : null}
         <div className="ms-auto flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          {!viewer && deploymentCapabilities.has("settings:manage") ? (
+            <WorkspaceModeSwitcher pluginIds={plugins.map((plugin) => plugin.id)} />
+          ) : null}
           <Button
             aria-label={
               themeMode === "dark"

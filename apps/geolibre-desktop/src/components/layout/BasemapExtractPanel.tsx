@@ -10,7 +10,6 @@ import {
   readPMTilesArchiveInfo,
   registerOfflineBasemapStyle,
   registerPMTilesArchive,
-  unregisterPMTilesArchive,
   type MapEngine,
 } from "@geolibre/map";
 import { extractPmtiles, type PmtilesExtractProgress } from "@geolibre/processing";
@@ -30,18 +29,27 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  type PointerEvent as ReactPointerEvent,
-  type RefObject,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { screenOverlayCovers, useExtentScreenOverlay } from "../../hooks/useExtentScreenOverlay";
-import { clamp } from "../../lib/clamp";
+import { useNativeMbtilesExtraction } from "../../hooks/useNativeMbtilesExtraction";
+import { useFloatingPanelGeometry } from "../../hooks/useFloatingPanelGeometry";
+import {
+  baseNameFromUrl,
+  CONFIRM_BYTES,
+  coordsFromBbox,
+  type CoordFields,
+  EMPTY_COORDS,
+  extractProgressPercent,
+  isBboxInvalid,
+  isProtomapsCompatible,
+  isZoomRangeInvalid,
+  packageZoomErrorKey,
+  parseBbox,
+  seededArchiveUrl,
+  URL_STORAGE_KEY,
+} from "../../lib/basemap-extract";
+import { forgetStyledBasemap, trackStyledBasemap } from "../../lib/styled-basemap-tracker";
 import {
   loadOfflineBasemaps,
   type OfflineBasemap,
@@ -59,11 +67,19 @@ import {
   setSavedOfflineBasemapFlavor,
   verifyNativeOfflinePackage,
 } from "../../lib/native-offline-packages";
-import { nativeLocalPmtilesProtocolUrl } from "../../lib/local-media-url";
+import { nativeLocalPmtilesProtocolUrl, nativeMbtilesProtocolUrl } from "../../lib/local-media-url";
+import { inspectNativeMbtilesSource } from "../../lib/native-mbtiles-extraction";
+import { frameNativeOfflinePackage } from "../../lib/native-offline-package-view";
 import { referencesNativeOfflinePackage } from "../../lib/offline-package-references";
 import { OfflineBasemapRequests } from "../../lib/offline-basemap-requests";
 import { formatBytes } from "../../lib/offline-regions";
 import { layerNameFromPath } from "./add-data/helpers";
+import {
+  managedMbtilesLayer,
+  MAX_OVERLAY_SPAN_DEG,
+  PANEL_LIMITS,
+  type Phase,
+} from "./basemap-extract/basemap-extract-helpers";
 import {
   isTauri,
   openLocalDataFileWithFallback,
@@ -72,122 +88,11 @@ import {
 } from "../../lib/tauri-io";
 import { sanitizeExportFileName } from "../../lib/vector-export";
 
-/** Default panel geometry (px); the user can drag it around the map area. */
-const PANEL_DEFAULT_W = 320;
-const PANEL_MARGIN = 12;
-/** Smallest the panel can be resized to, so the form stays usable. */
-const PANEL_MIN_W = 260;
-const PANEL_MIN_H = 240;
-
-/** Remembered across sessions so repeat extracts don't retype the archive URL. */
-const URL_STORAGE_KEY = "geolibre.basemapExtract.url";
-
-/** GeoLibre's Cloudflare Worker (workers/tiles) range-proxies the Protomaps
- * daily planet builds with CORS. */
-const PLANET_PROXY_PREFIX = "https://tiles.geolibre.app/pmtiles/";
-
-/**
- * Default archive URL: the latest Protomaps planet build through the proxy. The
- * Worker resolves `latest` to the newest daily build, so this URL is always
- * current (no client-side date to go stale) and works from any origin —
- * build.protomaps.com itself only allowlists a few and has no `latest` alias.
- */
-const DEFAULT_ARCHIVE_URL = `${PLANET_PROXY_PREFIX}latest.pmtiles`;
-
-/** Above this planned size the user must explicitly confirm the download. */
-const CONFIRM_BYTES = 150 * 1024 * 1024;
-
-type Phase = "idle" | "running" | "done";
-
-/**
- * A near-global box (e.g. "Use view" at a world/globe zoom) has corners that
- * project to the same pole or wrap around, so the four-corner SVG polygon
- * degenerates into a stray diagonal line. Past this span the panel takes the
- * engine's native rectangle instead.
- */
-const MAX_OVERLAY_SPAN_DEG = 170;
-
-interface PanelPos {
-  x: number;
-  y: number;
-}
-
-/** The four editable bounding-box fields, held as strings so partial edits
- * (a lone "-", an in-progress decimal) don't fight the controlled inputs. */
-interface CoordFields {
-  west: string;
-  south: string;
-  east: string;
-  north: string;
-}
-
-const EMPTY_COORDS: CoordFields = { west: "", south: "", east: "", north: "" };
-
 interface BasemapExtractPanelProps {
   open: boolean;
   onClose: () => void;
   mapControllerRef: RefObject<MapEngine | null>;
   mapReadyGeneration: number;
-}
-
-/** Round a coordinate to a readable-but-precise 6 decimal places. */
-function fmtCoord(value: number): string {
-  return Number(value.toFixed(6)).toString();
-}
-
-/** Parse the four coordinate fields into an ordered box, or `null` if any are
- * missing, out of the valid lng/lat range, or the box is degenerate. */
-function parseBbox(coords: CoordFields): [number, number, number, number] | null {
-  const west = Number(coords.west);
-  const south = Number(coords.south);
-  const east = Number(coords.east);
-  const north = Number(coords.north);
-  if (
-    coords.west === "" ||
-    coords.south === "" ||
-    coords.east === "" ||
-    coords.north === "" ||
-    !Number.isFinite(west) ||
-    !Number.isFinite(south) ||
-    !Number.isFinite(east) ||
-    !Number.isFinite(north) ||
-    west < -180 ||
-    east > 180 ||
-    south < -90 ||
-    north > 90 ||
-    west >= east ||
-    south >= north
-  ) {
-    return null;
-  }
-  return [west, south, east, north];
-}
-
-/** Coordinate fields from an ordered box, clamped to the valid lng/lat range so
- * a low-zoom "use view" that reads past ±180/±90 still forms a valid box. */
-function coordsFromBbox(bbox: [number, number, number, number]): CoordFields {
-  return {
-    west: fmtCoord(Math.max(bbox[0], -180)),
-    south: fmtCoord(Math.max(bbox[1], -90)),
-    east: fmtCoord(Math.min(bbox[2], 180)),
-    north: fmtCoord(Math.min(bbox[3], 90)),
-  };
-}
-
-/** Source layers a Protomaps basemap style targets; if an archive exposes some
- * of these it can render with the Protomaps flavors (styled as a basemap)
- * rather than a flat overlay. */
-const PROTOMAPS_SCHEMA_LAYERS = ["earth", "water", "roads", "places", "landcover"];
-
-/** `earth`/`water` are distinctively Protomaps-schema; `roads`/`places` are
- * generic names other vector schemas also use. Requiring one of the former
- * (plus two schema layers overall) keeps a non-Protomaps archive that merely
- * has a `roads`/`places` layer from being styled with Protomaps-specific
- * expressions and rendering blank. */
-function isProtomapsCompatible(sourceLayers: string[]): boolean {
-  const set = new Set(sourceLayers);
-  if (!set.has("earth") && !set.has("water")) return false;
-  return PROTOMAPS_SCHEMA_LAYERS.filter((l) => set.has(l)).length >= 2;
 }
 
 /** Bundled Protomaps glyphs/sprites live under the app's public dir. Resolve
@@ -199,66 +104,6 @@ function isProtomapsCompatible(sourceLayers: string[]): boolean {
  * turns the base-relative path into an absolute one that honours both. */
 const BASEMAP_ASSETS_BASE = new URL(`${import.meta.env.BASE_URL}basemaps-assets`, document.baseURI)
   .href;
-
-// Tracks the in-memory archive (and style-registry id) backing the currently
-// applied styled offline basemap. A styled basemap is not a GeoLibreLayer, so
-// removeLayerFromMap never frees its archive; we free the previous one here
-// when a different basemap is applied, deleted, or the panel supersedes it.
-//
-// Kept on globalThis (like the style registry and archive-key set this feature
-// adds) so it survives a Vite HMR reload of this module — a plain module `let`
-// would reset to null on reload and then fail to free the archive the live
-// PMTiles protocol still holds.
-type ActiveStyledBasemap = { archiveKey: string; id: string; persistent?: boolean } | null;
-const ACTIVE_STYLED_BASEMAP_KEY = "__geolibreActiveStyledBasemap";
-
-function activeStyledBasemap(): ActiveStyledBasemap {
-  const scope = globalThis as typeof globalThis & {
-    [ACTIVE_STYLED_BASEMAP_KEY]?: ActiveStyledBasemap;
-  };
-  return scope[ACTIVE_STYLED_BASEMAP_KEY] ?? null;
-}
-
-function setActiveStyledBasemap(value: ActiveStyledBasemap): void {
-  (
-    globalThis as typeof globalThis & {
-      [ACTIVE_STYLED_BASEMAP_KEY]?: ActiveStyledBasemap;
-    }
-  )[ACTIVE_STYLED_BASEMAP_KEY] = value;
-}
-
-/** Records the archive/id now backing the styled basemap, freeing the one it
- * replaces (a different id) so archives don't accumulate for the session. */
-function trackStyledBasemap(id: string, archiveKey: string, persistent = false): void {
-  const active = activeStyledBasemap();
-  if (active && active.id !== id && !active.persistent) {
-    unregisterPMTilesArchive(active.archiveKey);
-    evictOfflineBasemapStyle(active.id);
-  }
-  setActiveStyledBasemap({ id, archiveKey, persistent });
-}
-
-/** Frees a styled basemap's archive/style if it is the active one (e.g. on
- * delete), so nothing keeps its bytes resident after it's gone. */
-function forgetStyledBasemap(id: string): void {
-  const active = activeStyledBasemap();
-  if (active?.id !== id) return;
-  unregisterPMTilesArchive(active.archiveKey);
-  evictOfflineBasemapStyle(id);
-  setActiveStyledBasemap(null);
-}
-
-/** A layer/file base name from the archive URL, e.g. "planet" for
- * `https://host/planet.pmtiles`. */
-function baseNameFromUrl(url: string): string {
-  try {
-    const path = new URL(url).pathname;
-    const base = path.split("/").filter(Boolean).pop() ?? "basemap";
-    return base.replace(/\.pmtiles$/i, "") || "basemap";
-  } catch {
-    return "basemap";
-  }
-}
 
 /**
  * A floating, draggable panel that extracts a bbox/zoom subset of a remote
@@ -294,6 +139,7 @@ export function BasemapExtractPanel({
   const [coords, setCoords] = useState<CoordFields>(EMPTY_COORDS);
   const [drawing, setDrawing] = useState(false);
   const [url, setUrl] = useState("");
+  const [sourceKind, setSourceKind] = useState<"pmtiles" | "mbtiles">("pmtiles");
   const [minZoom, setMinZoom] = useState("0");
   const [maxZoom, setMaxZoom] = useState("15");
   // When set, apply the extract as a styled Protomaps basemap in this flavor
@@ -320,6 +166,9 @@ export function BasemapExtractPanel({
     if (request === catalogRequest.current) setSavedBasemaps(entries);
     return entries;
   }, []);
+  const cancelCatalogRequests = useCallback(() => {
+    catalogRequest.current += 1;
+  }, []);
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -334,10 +183,10 @@ export function BasemapExtractPanel({
     const unsubscribe = subscribeOfflineBasemaps(refresh);
     return () => {
       active = false;
-      catalogRequest.current++;
+      cancelCatalogRequests();
       unsubscribe();
     };
-  }, [open, refreshSavedBasemaps, t]);
+  }, [open, refreshSavedBasemaps, cancelCatalogRequests, t]);
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const renamingIdRef = useRef<string | null>(null);
@@ -347,6 +196,11 @@ export function BasemapExtractPanel({
   const [applicationRequests] = useState(
     () => new OfflineBasemapRequests(() => useAppStore.getState()),
   );
+  const nativeMbtiles = useNativeMbtilesExtraction(
+    open && sourceKind === "mbtiles",
+    applicationRequests,
+  );
+  const cancelNativeMbtiles = nativeMbtiles.cancel;
   useEffect(() => {
     if (!open) {
       applicationRequests.invalidate();
@@ -427,12 +281,7 @@ export function BasemapExtractPanel({
   }, []);
 
   const bbox = useMemo(() => parseBbox(coords), [coords]);
-  const bboxInvalid =
-    bbox === null &&
-    coords.west !== "" &&
-    coords.south !== "" &&
-    coords.east !== "" &&
-    coords.north !== "";
+  const bboxInvalid = isBboxInvalid(coords);
 
   const clearStatus = useCallback(() => {
     setSuccess(null);
@@ -440,21 +289,16 @@ export function BasemapExtractPanel({
   }, []);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<PanelPos | null>(null);
-  // Explicit size, null until first resized (the responsive default applies).
-  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
-  const resizeStart = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    // Parent-relative top-start corner (the panel is absolute within MapGrid),
-    // matching the drag coordinate system so pinning doesn't jump.
-    left: number;
-    top: number;
-    parentW: number;
-    parentH: number;
-  } | null>(null);
+  const {
+    pos,
+    setPos,
+    size,
+    setSize,
+    handleDragStart,
+    handleResizeStart,
+    handleResizeMove,
+    handleResizeEnd,
+  } = useFloatingPanelGeometry(panelRef, PANEL_LIMITS);
 
   // Cancels an in-flight extraction when the panel closes or a new run starts.
   const abortRef = useRef<AbortController | null>(null);
@@ -494,15 +338,14 @@ export function BasemapExtractPanel({
     // remembered *custom* URL. A remembered proxy URL — including an old dated
     // one saved before the `latest` default — defers to `latest` so the default
     // never pins a stale date; only a different host is restored.
-    let seededUrl = DEFAULT_ARCHIVE_URL;
+    let stored: string | null = null;
     try {
-      const stored = localStorage.getItem(URL_STORAGE_KEY);
-      if (stored && !stored.startsWith(PLANET_PROXY_PREFIX)) seededUrl = stored;
+      stored = localStorage.getItem(URL_STORAGE_KEY);
     } catch {
       // Storage may be unavailable (private mode); keep the default.
     }
-    setUrl(seededUrl);
-  }, [open]);
+    setUrl(seededArchiveUrl(stored));
+  }, [open, setPos, setSize]);
 
   // Keep the SVG overlay's corner positions in sync with the camera. Rendered
   // as an SVG so it sits above any deck.gl overlay, and projected through the
@@ -557,128 +400,88 @@ export function BasemapExtractPanel({
     [clearStatus],
   );
 
-  // Dragging the panel by its header. Mirrors the Raster Subset panel.
-  const handleDragStart = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if ((event.target as HTMLElement).closest("button")) return;
-      event.preventDefault();
-      const el = panelRef.current;
-      const parent = (el?.offsetParent as HTMLElement | null) ?? el?.parentElement ?? null;
-      const pb = parent?.getBoundingClientRect();
-      const eb = el?.getBoundingClientRect();
-      const start: PanelPos = pos ?? {
-        x: (eb?.left ?? 0) - (pb?.left ?? 0),
-        y: (eb?.top ?? 0) - (pb?.top ?? 0),
-      };
-      if (!pos) setPos(start);
-      const handle = event.currentTarget;
-      handle.setPointerCapture(event.pointerId);
-      const startX = event.clientX;
-      const startY = event.clientY;
-      const w = eb?.width ?? PANEL_DEFAULT_W;
-      const h = eb?.height ?? 0;
-      const move = (m: PointerEvent) => {
-        if (!panelRef.current) return;
-        const bounds = parent?.getBoundingClientRect();
-        const maxX = bounds ? bounds.width - w - PANEL_MARGIN : Number.POSITIVE_INFINITY;
-        const maxY = bounds ? bounds.height - h - PANEL_MARGIN : Number.POSITIVE_INFINITY;
-        setPos({
-          x: clamp(start.x + (m.clientX - startX), 0, Math.max(0, maxX)),
-          y: clamp(start.y + (m.clientY - startY), 0, Math.max(0, maxY)),
-        });
-      };
-      const end = () => {
-        if (handle.hasPointerCapture(event.pointerId))
-          handle.releasePointerCapture(event.pointerId);
-        handle.removeEventListener("pointermove", move);
-        handle.removeEventListener("pointerup", end);
-        handle.removeEventListener("pointercancel", end);
-      };
-      handle.addEventListener("pointermove", move);
-      handle.addEventListener("pointerup", end);
-      handle.addEventListener("pointercancel", end);
-    },
-    [pos],
-  );
-
-  // Resize from the bottom-end grip. Pins the top-start corner so the panel
-  // grows toward the grip, clamped to a usable minimum and the room to the
-  // viewport edge. Mirrors the Processing dialog's resize.
-  const handleResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    event.stopPropagation();
-    const el = panelRef.current;
-    if (!el) return;
-    const parent = (el.offsetParent as HTMLElement | null) ?? el.parentElement ?? null;
-    const pb = parent?.getBoundingClientRect();
-    const eb = el.getBoundingClientRect();
-    const left = eb.left - (pb?.left ?? 0);
-    const top = eb.top - (pb?.top ?? 0);
-    // Pin the top-start corner (parent-relative) so the panel grows toward the
-    // grip without jumping.
-    setPos({ x: left, y: top });
-    resizeStart.current = {
-      x: event.clientX,
-      y: event.clientY,
-      w: eb.width,
-      h: eb.height,
-      left,
-      top,
-      parentW: pb?.width ?? window.innerWidth,
-      parentH: pb?.height ?? window.innerHeight,
-    };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }, []);
-
-  const handleResizeMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    const start = resizeStart.current;
-    if (!start) return;
-    // In an RTL layout the grip renders on the physical left, so the drag
-    // delta is inverted and the room to the edge is measured to the left. Pin
-    // the physical right edge by shifting `pos.x` as the width changes.
-    const isRtl = document.documentElement.dir === "rtl";
-    const availW = isRtl
-      ? start.left + start.w - PANEL_MARGIN
-      : start.parentW - start.left - PANEL_MARGIN;
-    const availH = start.parentH - start.top - PANEL_MARGIN;
-    const deltaX = event.clientX - start.x;
-    const newW = clamp(
-      start.w + (isRtl ? -deltaX : deltaX),
-      Math.min(PANEL_MIN_W, availW),
-      Math.max(PANEL_MIN_W, availW),
-    );
-    if (isRtl) setPos({ x: start.left + start.w - newW, y: start.top });
-    setSize({
-      w: newW,
-      h: clamp(
-        start.h + (event.clientY - start.y),
-        Math.min(PANEL_MIN_H, availH),
-        Math.max(PANEL_MIN_H, availH),
-      ),
-    });
-  }, []);
-
-  const handleResizeEnd = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    resizeStart.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-  }, []);
-
   const minZoomValue = Number(minZoom);
   const maxZoomValue = Number(maxZoom);
-  const zoomInvalid =
-    minZoom === "" ||
-    maxZoom === "" ||
-    !Number.isInteger(minZoomValue) ||
-    !Number.isInteger(maxZoomValue) ||
-    minZoomValue < 0 ||
-    maxZoomValue > 30 ||
-    minZoomValue > maxZoomValue;
+  const zoomInvalid = isZoomRangeInvalid(minZoom, maxZoom);
 
   const urlValue = url.trim();
-  const running = phase === "running";
-  const canExtract = !running && urlValue !== "" && bbox !== null && !zoomInvalid;
+  const running = phase === "running" || nativeMbtiles.busy;
+  const nativeVectorMissingLayers =
+    nativeMbtiles.source?.metadata.tileType === "vector" &&
+    nativeMbtiles.source.metadata.sourceLayers.length === 0;
+  const nativeCanStyle =
+    nativeMbtiles.source?.metadata.tileType === "vector" &&
+    isProtomapsCompatible(
+      nativeMbtiles.source.metadata.sourceLayers,
+      nativeMbtiles.source.metadata.sourceLayerFields,
+    );
+  const canExtract =
+    !running &&
+    bbox !== null &&
+    !zoomInvalid &&
+    (sourceKind === "mbtiles"
+      ? nativeMbtiles.source != null && !nativeVectorMissingLayers
+      : urlValue !== "");
+
+  const handlePickMbtiles = async () => {
+    setApplyingId(null);
+    clearStatus();
+    const selected = await nativeMbtiles.selectSource();
+    if (!selected) return;
+    if (selected.metadata.bounds) setCoords(coordsFromBbox(selected.metadata.bounds));
+    setMinZoom(String(Math.max(0, selected.metadata.minZoom ?? 0)));
+    setMaxZoom(String(Math.min(30, selected.metadata.maxZoom ?? 15)));
+  };
+
+  const handleExtractMbtiles = async () => {
+    if (!bbox || zoomInvalid) return;
+    setApplyingId(null);
+    clearStatus();
+    const requestedZoomError = packageZoomErrorKey(
+      minZoomValue,
+      useAppStore.getState().preferences.map.maxZoom,
+    );
+    if (requestedZoomError) {
+      applicationRequests.invalidate();
+      setError(t(requestedZoomError, { zoom: minZoomValue }));
+      return;
+    }
+    const completed = await nativeMbtiles.extract(
+      { bbox, minZoom: minZoomValue, maxZoom: maxZoomValue },
+      nativeCanStyle && flavor ? flavor : null,
+    );
+    if (!completed) return;
+    void refreshSavedBasemaps().catch((failure: unknown) => {
+      if (completed.request.isProjectCurrent() && !completed.signal.aborted)
+        setError(failure instanceof Error ? failure.message : String(failure));
+    });
+    if (completed.signal.aborted || !completed.request.isCurrent()) return;
+    try {
+      const { package: entry, sourceLayers, tileFormat } = completed.result;
+      const savedZoomError = packageZoomErrorKey(
+        entry.minZoom,
+        useAppStore.getState().preferences.map.maxZoom,
+        true,
+      );
+      if (savedZoomError)
+        throw new Error(t(savedZoomError, { name: entry.name, zoom: entry.minZoom }));
+      if (entry.tileType === "raster" || entry.flavor != null) {
+        setBasemapStyleUrl(
+          nativeOfflineBasemapStyleUrl(entry, (entry.flavor as ProtomapsFlavor | null) ?? "light"),
+        );
+        trackStyledBasemap(entry.id, nativeMbtilesProtocolUrl(entry.savedPath), true);
+      } else addLayer(managedMbtilesLayer(entry, sourceLayers, tileFormat));
+      frameNativeOfflinePackage(mapControllerRef.current, entry);
+      setSuccess(t("basemapExtract.successMbtiles", { count: completed.result.tileCount }));
+    } catch (failure) {
+      if (completed.request.isProjectCurrent() && !completed.signal.aborted)
+        setError(failure instanceof Error ? failure.message : String(failure));
+    }
+  };
 
   const handleExtract = useCallback(async () => {
     if (!bbox || zoomInvalid || urlValue === "") return;
+    cancelNativeMbtiles();
     abortRef.current?.abort();
     const controller = new AbortController();
     const request = applicationRequests.begin();
@@ -884,6 +687,7 @@ export function BasemapExtractPanel({
     setBasemapStyleUrl,
     refreshSavedBasemaps,
     applicationRequests,
+    cancelNativeMbtiles,
     t,
   ]);
 
@@ -908,12 +712,14 @@ export function BasemapExtractPanel({
       // as overlays (user picked "None", or the archive failed the Protomaps
       // schema check) have `flavor === null` — forcing them through
       // buildProtomapsBasemapStyle would render a blank/broken basemap.
+      const nativeTilePackage =
+        entry.managed && (entry.archiveFormat === "mbtiles" || entry.tileType === "raster");
       if (
-        entry.tileType !== "vector" ||
-        entry.flavor == null ||
+        (!nativeTilePackage && (entry.tileType !== "vector" || entry.flavor == null)) ||
         deletingPackageIds.current.has(entry.id)
       )
         return;
+      cancelNativeMbtiles();
       setApplyingId(entry.id);
       setError(null);
       setSuccess(null);
@@ -922,9 +728,41 @@ export function BasemapExtractPanel({
         if (entry.managed) {
           const verified = await verifyNativeOfflinePackage(entry.id);
           if (!request.isCurrent()) return;
-          const useFlavor = entry.flavor as ProtomapsFlavor;
-          setBasemapStyleUrl(nativeOfflineBasemapStyleUrl(verified, useFlavor));
-          trackStyledBasemap(entry.id, nativeLocalPmtilesProtocolUrl(verified.savedPath), true);
+          const zoomError = packageZoomErrorKey(
+            verified.minZoom,
+            useAppStore.getState().preferences.map.maxZoom,
+          );
+          if (zoomError) throw new Error(t(zoomError, { zoom: verified.minZoom }));
+          if (
+            verified.archiveFormat === "mbtiles" &&
+            verified.tileType === "vector" &&
+            verified.flavor == null
+          ) {
+            const metadata = await inspectNativeMbtilesSource(
+              verified.savedPath,
+              new AbortController().signal,
+            );
+            if (!request.isCurrent()) return;
+            if (metadata.sourceLayers.length === 0)
+              throw new Error(t("basemapExtract.errorNoSourceLayers"));
+            const alreadyOnMap = useAppStore
+              .getState()
+              .layers.some((layer) => referencesNativeOfflinePackage(layer, verified.id));
+            if (!alreadyOnMap)
+              addLayer(managedMbtilesLayer(verified, metadata.sourceLayers, metadata.format));
+          } else {
+            const useFlavor = (entry.flavor as ProtomapsFlavor | null) ?? "light";
+            setBasemapStyleUrl(nativeOfflineBasemapStyleUrl(verified, useFlavor));
+            trackStyledBasemap(
+              entry.id,
+              verified.archiveFormat === "mbtiles"
+                ? nativeMbtilesProtocolUrl(verified.savedPath)
+                : nativeLocalPmtilesProtocolUrl(verified.savedPath),
+              true,
+            );
+          }
+          if (verified.archiveFormat === "mbtiles")
+            frameNativeOfflinePackage(mapControllerRef.current, verified);
           setSuccess(t("basemapExtract.successCachedApplied"));
           return;
         }
@@ -960,7 +798,7 @@ export function BasemapExtractPanel({
         if (request.isLatest()) setApplyingId(null);
       }
     },
-    [applicationRequests, setBasemapStyleUrl, t],
+    [applicationRequests, setBasemapStyleUrl, cancelNativeMbtiles, addLayer, mapControllerRef, t],
   );
 
   // Change a saved basemap's flavor. Persists it, and re-styles live if the
@@ -1016,6 +854,7 @@ export function BasemapExtractPanel({
   // "Saved basemaps".
   const [opening, setOpening] = useState(false);
   const openPmtilesAsBasemap = useCallback(async () => {
+    cancelNativeMbtiles();
     setOpening(true);
     setError(null);
     setSuccess(null);
@@ -1109,12 +948,16 @@ export function BasemapExtractPanel({
     } finally {
       setOpening(false);
     }
-  }, [applicationRequests, flavor, refreshSavedBasemaps, setBasemapStyleUrl, t]);
+  }, [
+    applicationRequests,
+    flavor,
+    refreshSavedBasemaps,
+    setBasemapStyleUrl,
+    cancelNativeMbtiles,
+    t,
+  ]);
 
-  const percent =
-    progress && progress.dataBytesTotal > 0
-      ? Math.round((progress.dataBytesReceived / progress.dataBytesTotal) * 100)
-      : 0;
+  const percent = extractProgressPercent(progress);
   const phaseLabel =
     progress?.phase === "data"
       ? t("basemapExtract.phaseData")
@@ -1174,22 +1017,66 @@ export function BasemapExtractPanel({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3 text-sm">
-          <div className="space-y-1">
-            <Label htmlFor="basemap-extract-url" className="text-xs">
-              {t("basemapExtract.url")}
-            </Label>
-            <Input
-              id="basemap-extract-url"
-              type="url"
-              placeholder={t("basemapExtract.urlPlaceholder")}
-              value={url}
-              disabled={running}
-              onChange={(e) => {
-                setUrl(e.target.value);
-                clearStatus();
-              }}
-            />
-          </div>
+          {isTauri() ? (
+            <div className="space-y-1">
+              <Label htmlFor="basemap-extract-source" className="text-xs">
+                {t("basemapExtract.source")}
+              </Label>
+              <Select
+                id="basemap-extract-source"
+                value={sourceKind}
+                disabled={running}
+                onChange={(event) => {
+                  cancelNativeMbtiles();
+                  setSourceKind(event.target.value as "pmtiles" | "mbtiles");
+                  clearStatus();
+                }}
+              >
+                <option value="pmtiles">{t("basemapExtract.remotePmtiles")}</option>
+                <option value="mbtiles">{t("basemapExtract.localMbtiles")}</option>
+              </Select>
+            </div>
+          ) : null}
+          {sourceKind === "pmtiles" ? (
+            <div className="space-y-1">
+              <Label htmlFor="basemap-extract-url" className="text-xs">
+                {t("basemapExtract.url")}
+              </Label>
+              <Input
+                id="basemap-extract-url"
+                type="url"
+                placeholder={t("basemapExtract.urlPlaceholder")}
+                value={url}
+                disabled={running}
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  clearStatus();
+                }}
+              />
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={running}
+                onClick={() => void handlePickMbtiles()}
+              >
+                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                {t("basemapExtract.chooseMbtiles")}
+              </Button>
+              {nativeMbtiles.source ? (
+                <p className="text-xs break-words">{nativeMbtiles.source.metadata.name}</p>
+              ) : null}
+              <p className="text-xs text-muted-foreground">{t("basemapExtract.mbtilesHint")}</p>
+              {nativeVectorMissingLayers ? (
+                <p className="text-xs text-destructive">
+                  {t("basemapExtract.errorNoSourceLayers")}
+                </p>
+              ) : null}
+            </div>
+          )}
 
           <div className="flex gap-2">
             <Button
@@ -1308,32 +1195,38 @@ export function BasemapExtractPanel({
             <p className="text-xs text-destructive">{t("basemapExtract.zoomHint")}</p>
           ) : null}
 
-          <div className="space-y-1">
-            <Label htmlFor="basemap-extract-style" className="text-xs">
-              {t("basemapExtract.style")}
-            </Label>
-            <Select
-              id="basemap-extract-style"
-              value={flavor}
-              disabled={running}
-              onChange={(e) => {
-                setFlavor(e.target.value as ProtomapsFlavor | "");
-                clearStatus();
-              }}
-            >
-              {PROTOMAPS_FLAVORS.map((f) => (
-                <option key={f} value={f}>
-                  {t(`basemapExtract.flavor.${f}`)}
-                </option>
-              ))}
-              <option value="">{t("basemapExtract.flavorOverlay")}</option>
-            </Select>
+          {sourceKind === "pmtiles" || nativeCanStyle ? (
+            <div className="space-y-1">
+              <Label htmlFor="basemap-extract-style" className="text-xs">
+                {t("basemapExtract.style")}
+              </Label>
+              <Select
+                id="basemap-extract-style"
+                value={flavor}
+                disabled={running}
+                onChange={(e) => {
+                  setFlavor(e.target.value as ProtomapsFlavor | "");
+                  clearStatus();
+                }}
+              >
+                {PROTOMAPS_FLAVORS.map((f) => (
+                  <option key={f} value={f}>
+                    {t(`basemapExtract.flavor.${f}`)}
+                  </option>
+                ))}
+                <option value="">{t("basemapExtract.flavorOverlay")}</option>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                {flavor === ""
+                  ? t("basemapExtract.styleHintOverlay")
+                  : t("basemapExtract.styleHintBasemap")}
+              </p>
+            </div>
+          ) : (
             <p className="text-xs text-muted-foreground">
-              {flavor === ""
-                ? t("basemapExtract.styleHintOverlay")
-                : t("basemapExtract.styleHintBasemap")}
+              {t("basemapExtract.mbtilesRenderingHint")}
             </p>
-          </div>
+          )}
 
           {pendingPlan ? (
             <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3">
@@ -1369,7 +1262,7 @@ export function BasemapExtractPanel({
             </div>
           ) : null}
 
-          {running && !pendingPlan ? (
+          {phase === "running" && !pendingPlan ? (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>{phaseLabel}</span>
@@ -1408,9 +1301,19 @@ export function BasemapExtractPanel({
             </div>
           ) : null}
 
-          {error ? (
+          {nativeMbtiles.busy ? (
+            <p className="text-xs text-muted-foreground" role="status">
+              {nativeMbtiles.phase === "inspect"
+                ? t("basemapExtract.inspectingMbtiles")
+                : t("basemapExtract.mbtilesProgress", {
+                    count: nativeMbtiles.progress?.tileCount ?? 0,
+                    size: formatBytes(nativeMbtiles.progress?.payloadBytes ?? 0),
+                  })}
+            </p>
+          ) : null}
+          {error || nativeMbtiles.error ? (
             <p className="text-xs text-destructive" role="alert">
-              {error}
+              {error ?? nativeMbtiles.error}
             </p>
           ) : null}
           {success ? (
@@ -1422,7 +1325,12 @@ export function BasemapExtractPanel({
 
           <div className="flex flex-wrap justify-end gap-2">
             {running && !pendingPlan ? (
-              <Button type="button" size="sm" variant="outline" onClick={handleCancel}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={sourceKind === "mbtiles" ? cancelNativeMbtiles : handleCancel}
+              >
                 {t("common.cancel")}
               </Button>
             ) : null}
@@ -1430,7 +1338,9 @@ export function BasemapExtractPanel({
               type="button"
               size="sm"
               disabled={!canExtract}
-              onClick={() => void handleExtract()}
+              onClick={() =>
+                void (sourceKind === "mbtiles" ? handleExtractMbtiles() : handleExtract())
+              }
             >
               {running ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -1569,13 +1479,31 @@ export function BasemapExtractPanel({
                               type="button"
                               className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
                               disabled={
-                                entry.tileType !== "vector" ||
-                                entry.flavor == null ||
+                                (!(
+                                  entry.managed &&
+                                  (entry.archiveFormat === "mbtiles" || entry.tileType === "raster")
+                                ) &&
+                                  (entry.tileType !== "vector" || entry.flavor == null)) ||
+                                Boolean(entry.unavailableReason) ||
                                 applyingId === entry.id
                               }
                               onClick={() => void applySaved(entry)}
-                              title={t("basemapExtract.apply")}
-                              aria-label={t("basemapExtract.apply")}
+                              title={t(
+                                entry.managed &&
+                                  entry.archiveFormat === "mbtiles" &&
+                                  entry.tileType === "vector" &&
+                                  entry.flavor == null
+                                  ? "basemapExtract.addPackageToMap"
+                                  : "basemapExtract.apply",
+                              )}
+                              aria-label={t(
+                                entry.managed &&
+                                  entry.archiveFormat === "mbtiles" &&
+                                  entry.tileType === "vector" &&
+                                  entry.flavor == null
+                                  ? "basemapExtract.addPackageToMap"
+                                  : "basemapExtract.apply",
+                              )}
                             >
                               {applyingId === entry.id ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

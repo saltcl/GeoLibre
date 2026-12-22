@@ -18,9 +18,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -28,17 +28,23 @@ from pydantic import BaseModel
 
 from geolibre_server.workers import load_worker_source
 
+from .artifact_store import PerTenantArtifactStore
 from .conversion import (
     _RUNTIME_SETUP_LOCK,
+    _managed_runtime_dir,
     _runtime_python,
     _start_job,
-    _validate_paths,
 )
+from .fs_sandbox import validate_paths
 from .runtime import (
-    RUNTIME_DISCOVERY_TIMEOUT_SECS,
     RuntimeBootstrapError,
-    _clean_env,
-    _subprocess_startup_kwargs,
+    _is_valid_managed_uv,
+    _uv_release_archive,
+    _venv_python,
+    can_bootstrap_uv,
+    ensure_runtime_packages,
+    probe_python_import,
+    resolve_configured_python,
 )
 
 router = APIRouter(prefix="/pointcloud", tags=["pointcloud"])
@@ -73,19 +79,14 @@ def _check_pointcloud_import(python: str) -> bool:
     Returns:
         True when ``laspy`` and ``lazrs`` import.
     """
-    try:
-        completed = subprocess.run(
-            [python, "-c", "import laspy, lazrs, numpy"],
-            check=False,
-            capture_output=True,
-            text=True,
-            env=_clean_env(),
-            timeout=RUNTIME_DISCOVERY_TIMEOUT_SECS,
-            **_subprocess_startup_kwargs(),
+    return (
+        probe_python_import(
+            python,
+            "import laspy, lazrs, numpy",
+            fallback_error="laspy / lazrs import failed",
         )
-    except subprocess.TimeoutExpired:
-        return False
-    return completed.returncode == 0
+        is None
+    )
 
 
 def _ensure_pointcloud_runtime() -> str:
@@ -97,34 +98,23 @@ def _ensure_pointcloud_runtime() -> str:
     Raises:
         RuntimeBootstrapError: When the runtime or the install is unavailable.
     """
-    python = _runtime_python()
-    if _check_pointcloud_import(python):
-        return python
-    # The conversion runtime's own setup lock: this install mutates the same
-    # venv its bootstrap creates and repopulates.
-    with _RUNTIME_SETUP_LOCK:
-        if _check_pointcloud_import(python):
-            return python
-        # Local import: runtime.py owns uv discovery for every router.
-        from .runtime import _uv_executable
-
-        completed = subprocess.run(
-            [_uv_executable(), "pip", "install", "--python", python, *POINTCLOUD_PACKAGES],
-            check=False,
-            capture_output=True,
-            text=True,
-            env=_clean_env(),
-            timeout=600,
-            **_subprocess_startup_kwargs(),
-        )
-        if completed.returncode != 0 or not _check_pointcloud_import(python):
-            detail = (completed.stderr or completed.stdout or "").strip()[-500:]
-            raise RuntimeBootstrapError(f"Could not install point cloud support: {detail}")
-    return python
+    return ensure_runtime_packages(
+        _runtime_python(),
+        packages=POINTCLOUD_PACKAGES,
+        check_import=_check_pointcloud_import,
+        lock=_RUNTIME_SETUP_LOCK,
+        label="point cloud",
+        timeout=600,
+        run_subprocess=subprocess.run,
+    )
 
 
 PAYLOAD_MAX_AGE_SECS = 3600
 _PRIVATE_PAYLOAD_DIR: str | None = None
+_PAYLOAD_STORE = PerTenantArtifactStore(
+    "geolibre-pointcloud-payloads",
+    fallback_prefix="geolibre-pointcloud-",
+)
 
 
 def _payload_dir() -> str:
@@ -138,41 +128,94 @@ def _payload_dir() -> str:
         The folder path.
     """
     global _PRIVATE_PAYLOAD_DIR
-    folder = Path(tempfile.gettempdir()) / "geolibre-pointcloud-payloads"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    # A folder another user pre-created (or can write to) in a shared temp
-    # directory could have a payload swapped before the job reads it; use a
-    # fresh private folder instead.
-    info = folder.stat()
-    if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-        if _PRIVATE_PAYLOAD_DIR is None or not Path(_PRIVATE_PAYLOAD_DIR).is_dir():
-            _PRIVATE_PAYLOAD_DIR = tempfile.mkdtemp(prefix="geolibre-pointcloud-")
-        folder = Path(_PRIVATE_PAYLOAD_DIR)
-    cutoff = time.time() - PAYLOAD_MAX_AGE_SECS
-    for stale in folder.glob("labels-*.json"):
-        try:
-            if stale.stat().st_mtime < cutoff:
-                stale.unlink()
-        except OSError:
-            pass
+    _PAYLOAD_STORE.private_fallback_dir = _PRIVATE_PAYLOAD_DIR
+    folder = _PAYLOAD_STORE.prune_stale_files(
+        "labels-*.json",
+        max_age_secs=PAYLOAD_MAX_AGE_SECS,
+        gettempdir=tempfile.gettempdir,
+    )
+    _PRIVATE_PAYLOAD_DIR = _PAYLOAD_STORE.private_fallback_dir
     return str(folder)
+
+
+def _check_conversion_import(python: str) -> bool:
+    """Whether the runtime can import the core conversion stack (duckdb + rio_cogeo)."""
+    return (
+        probe_python_import(
+            python,
+            "import duckdb, rio_cogeo",
+            fallback_error="duckdb / rio-cogeo import failed",
+        )
+        is None
+    )
+
+
+def _probe_existing_runtime_python() -> str | None:
+    """Return an already-present conversion runtime Python without bootstrapping one."""
+    configured = resolve_configured_python("GEOLIBRE_CONVERSION_PYTHON", label="conversion")
+    if configured:
+        return configured
+    python = _venv_python(_managed_runtime_dir())
+    if python.is_file() and (os.name == "nt" or os.access(str(python), os.X_OK)):
+        return str(python)
+    return None
+
+
+def _can_bootstrap_uv() -> bool:
+    """Return whether uv is available locally or can be auto-bootstrapped on this platform."""
+    return can_bootstrap_uv(
+        which_fn=shutil.which,
+        is_valid_managed_fn=_is_valid_managed_uv,
+        archive_fn=_uv_release_archive,
+    )
 
 
 @router.get("/status")
 def pointcloud_status():
-    """Report whether labelled point cloud rewrites are available."""
+    """Report whether labelled point cloud rewrites are available without blocking on installs."""
     try:
-        _ensure_pointcloud_runtime()
-        return {"available": True, "message": "Point cloud runtime (laspy + lazrs) is available."}
+        configured_python = bool(os.environ.get("GEOLIBRE_CONVERSION_PYTHON"))
+        python = _probe_existing_runtime_python()
+        if python is not None:
+            conversion_ready = _check_conversion_import(python)
+            if conversion_ready and _check_pointcloud_import(python):
+                return {
+                    "available": True,
+                    "installed": True,
+                    "message": "Point cloud runtime (laspy + lazrs) is available.",
+                }
+            if configured_python and not conversion_ready:
+                raise RuntimeBootstrapError(
+                    "Configured conversion Python is missing duckdb / rio-cogeo."
+                )
+        if _can_bootstrap_uv():
+            return {
+                "available": True,
+                "installed": False,
+                "message": (
+                    "Point cloud runtime (laspy + lazrs) is not installed yet and will be "
+                    "installed on first use."
+                ),
+            }
+        return {
+            "available": False,
+            "installed": False,
+            "message": "Point cloud runtime (laspy + lazrs) is not installed.",
+        }
     except RuntimeBootstrapError as exc:
         logger.warning("Point cloud runtime unavailable: %s", exc)
         return {
             "available": False,
+            "installed": False,
             "message": "Point cloud runtime is unavailable. Check the sidecar logs.",
         }
     except Exception:
         logger.exception("Unexpected error while checking the point cloud runtime")
-        return {"available": False, "message": "Point cloud runtime status check failed."}
+        return {
+            "available": False,
+            "installed": False,
+            "message": "Point cloud runtime status check failed.",
+        }
 
 
 @router.post("/apply-labels")
@@ -182,7 +225,7 @@ def pointcloud_apply_labels(request: ApplyLabelsRequest):
     Runs as a background job on the conversion runtime; poll it with
     ``GET /conversion/jobs/{job_id}``.
     """
-    input_path, output_path = _validate_paths(request.input_path, request.output_path)
+    input_path, output_path = validate_paths(request.input_path, request.output_path)
     for path, label in ((input_path, "input"), (output_path, "output")):
         if Path(path).suffix.lower() not in _POINTCLOUD_EXTENSIONS:
             raise HTTPException(status_code=400, detail=f"The {label} must be a .las or .laz file")

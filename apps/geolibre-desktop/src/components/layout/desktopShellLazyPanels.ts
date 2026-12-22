@@ -1,6 +1,16 @@
 // Code-split panels and dialogs mounted by DesktopShell. Each is loaded on
-// first render and falls back to a no-op component if its chunk fails to load.
+// first render, with fallbacks that keep the shell usable if a chunk fails to load.
 import { lazy } from "react";
+import { OgcProcessesLoadError } from "../processing/OgcProcessesLoadError";
+
+export const OgcProcessesDialog = lazy(() =>
+  import("../processing/OgcProcessesDialog")
+    .then((module) => ({ default: module.OgcProcessesDialog }))
+    .catch((error) => {
+      console.error("Failed to load OgcProcessesDialog", error);
+      return { default: OgcProcessesLoadError };
+    }),
+);
 
 export const ProcessingDialog = lazy(() =>
   import("../processing/ProcessingDialog")
@@ -196,6 +206,32 @@ export const RasterToolsDialog = lazy(() =>
       console.error("Failed to load RasterToolsDialog", error);
       const Fallback = (() =>
         null) as unknown as typeof import("../processing/RasterToolsDialog").RasterToolsDialog;
+      return { default: Fallback };
+    }),
+);
+
+export const ChangeDetectionDialog = lazy(() =>
+  import("../processing/ChangeDetectionDialog")
+    .then((module) => ({
+      default: module.ChangeDetectionDialog,
+    }))
+    .catch((error) => {
+      console.error("Failed to load ChangeDetectionDialog", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../processing/ChangeDetectionDialog").ChangeDetectionDialog;
+      return { default: Fallback };
+    }),
+);
+
+export const EmbeddingAnalyticsDialog = lazy(() =>
+  import("../processing/EmbeddingAnalyticsDialog")
+    .then((module) => ({
+      default: module.EmbeddingAnalyticsDialog,
+    }))
+    .catch((error) => {
+      console.error("Failed to load EmbeddingAnalyticsDialog", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../processing/EmbeddingAnalyticsDialog").EmbeddingAnalyticsDialog;
       return { default: Fallback };
     }),
 );

@@ -12,14 +12,22 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from geolibre_server.workers import ERROR_MARKER, RESULT_MARKER, load_worker_source
 
+from .fs_sandbox import (
+    is_within_roots as _sandbox_is_within_roots,
+)
+from .fs_sandbox import (
+    validate_input_path as _sandbox_validate_input_path,
+)
+from .fs_sandbox import (
+    validate_paths as _sandbox_validate_paths,
+)
 from .job_manager import JobManager
 from .runtime import (
-    RUNTIME_DISCOVERY_TIMEOUT_SECS,
     RUNTIME_SETUP_TIMEOUT_SECS,
     JobState,
     RuntimeBootstrapError,
@@ -28,7 +36,10 @@ from .runtime import (
     _runtime_setup_env,
     _subprocess_startup_kwargs,
     _uv_executable,
-    _venv_python,
+    check_python_import,
+    ensure_managed_venv,
+    resolve_configured_python,
+    run_runtime_setup_command,
 )
 from .runtime import (
     _utc_now as _utc_now,
@@ -127,18 +138,6 @@ except SystemExit as exc:
     print("{marker}" + " ".join(message.split()), flush=True)
     raise SystemExit(1) from None
 """.replace("{marker}", _ERROR_MARKER)
-
-# Optional allowlist of directories that conversion inputs/outputs must live
-# under, set via GEOLIBRE_CONVERSION_ROOTS (os.pathsep-separated). Unset means
-# no restriction (the default for the desktop app, where paths are the user's
-# own filesystem). The bundled Docker image sets this so the sidecar — which is
-# reachable same-origin through the nginx proxy — cannot read or overwrite
-# arbitrary container paths.
-_CONVERSION_ROOTS = [
-    str(Path(root).expanduser().resolve())
-    for root in os.environ.get("GEOLIBRE_CONVERSION_ROOTS", "").split(os.pathsep)
-    if root.strip()
-]
 
 MAX_RETAINED_JOBS = 100
 # Concurrent pending/running conversion (and raster) jobs. Finished jobs are
@@ -275,81 +274,35 @@ def _check_runtime_import(python_executable: str) -> None:
     only and is checked when that job runs, so an arm64 container without it can
     still serve the GeoParquet/FlatGeobuf/COG conversions.
     """
-    try:
-        completed = subprocess.run(
-            [python_executable, "-c", "import duckdb, rio_cogeo"],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_clean_env(),
-            timeout=RUNTIME_DISCOVERY_TIMEOUT_SECS,
-            **_subprocess_startup_kwargs(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeBootstrapError(
-            f"{python_executable}: import timed out after {RUNTIME_DISCOVERY_TIMEOUT_SECS} seconds"
-        ) from exc
-    if completed.returncode != 0:
-        detail = (
-            completed.stderr.strip()
-            or completed.stdout.strip()
-            or "duckdb / rio-cogeo import failed"
-        )
-        raise RuntimeBootstrapError(f"{python_executable}: {detail}")
+    check_python_import(
+        python_executable,
+        "import duckdb, rio_cogeo",
+        fallback_error="duckdb / rio-cogeo import failed",
+    )
 
 
 def _run_runtime_setup_command(command: list[str]) -> None:
     """Run a uv command used to create or update the conversion runtime."""
-    completed = subprocess.run(
+    run_runtime_setup_command(
         command,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        label="Conversion",
         env=_runtime_setup_env(),
         timeout=RUNTIME_SETUP_TIMEOUT_SECS,
-        **_subprocess_startup_kwargs(),
     )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise RuntimeBootstrapError(
-            f"Conversion runtime setup failed while running {' '.join(command)}. {detail}"
-        )
 
 
 def _ensure_managed_runtime() -> str:
     """Create or update the managed conversion runtime and return its Python."""
-    env_dir = _managed_runtime_dir()
-    python = _venv_python(env_dir)
-    with _RUNTIME_SETUP_LOCK:
-        if python.exists():
-            try:
-                _check_runtime_import(str(python))
-                return str(python)
-            except RuntimeBootstrapError:
-                pass
-
-        uv = _uv_executable()
-        env_dir.parent.mkdir(parents=True, exist_ok=True)
-        if not python.exists():
-            _run_runtime_setup_command(
-                [uv, "venv", "--python", CONVERSION_PYTHON_VERSION, str(env_dir)]
-            )
-        _run_runtime_setup_command(
-            [
-                uv,
-                "pip",
-                "install",
-                "--python",
-                str(python),
-                *CONVERSION_RUNTIME_PACKAGES,
-            ]
-        )
-        _check_runtime_import(str(python))
-        return str(python)
+    return ensure_managed_venv(
+        _managed_runtime_dir(),
+        python_version=CONVERSION_PYTHON_VERSION,
+        packages=CONVERSION_RUNTIME_PACKAGES,
+        check_import=_check_runtime_import,
+        lock=_RUNTIME_SETUP_LOCK,
+        label="Conversion",
+        uv_executable_fn=lambda: _uv_executable(),
+        run_setup_fn=_run_runtime_setup_command,
+    )
 
 
 _CHECKED_RUNTIME_PYTHON: str | None = None
@@ -375,103 +328,29 @@ def _runtime_python() -> str:
         if cached is not None and os.path.isfile(cached):
             return cached
         _CHECKED_RUNTIME_PYTHON = None
-        configured = os.environ.get("GEOLIBRE_CONVERSION_PYTHON")
+        configured = resolve_configured_python("GEOLIBRE_CONVERSION_PYTHON", label="conversion")
         if configured:
-            resolved = str(Path(configured).expanduser())
-            if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
-                _check_runtime_import(resolved)
-                _CHECKED_RUNTIME_PYTHON = resolved
-                return resolved
-            raise RuntimeBootstrapError(
-                f"Configured conversion Python is not executable: {configured}"
-            )
+            _check_runtime_import(configured)
+            _CHECKED_RUNTIME_PYTHON = configured
+            return configured
         resolved = _ensure_managed_runtime()
         _CHECKED_RUNTIME_PYTHON = resolved
         return resolved
 
 
 def _is_within_roots(path: Path) -> bool:
-    """Return whether a resolved path lives under an allowlisted root.
-
-    Uses ``Path.is_relative_to`` so filesystem roots (``/``, a Windows drive)
-    work — naive ``startswith(root + sep)`` would produce ``//`` and reject
-    valid descendants. When a per-tenant workspace root is configured via
-    ``GEOLIBRE_TENANT_WORKSPACES_ROOT``, the path must also reside inside the
-    calling tenant's subdirectory.
-    """
-    from .tenant import is_tenant_workspaces_configured, tenant_workspace_root
-
-    resolved = path.resolve()
-    tenant_root = tenant_workspace_root()
-    if is_tenant_workspaces_configured():
-        # Fail closed: when per-tenant workspace confinement is configured,
-        # tenant-less requests must not fall back to shared conversion roots.
-        if tenant_root is None:
-            return False
-        if not (resolved == tenant_root or resolved.is_relative_to(tenant_root)):
-            return False
-    if not _CONVERSION_ROOTS:
-        return True
-    return any(
-        resolved == Path(root) or resolved.is_relative_to(root) for root in _CONVERSION_ROOTS
-    )
+    """Return whether a resolved path lives under an allowlisted root."""
+    return _sandbox_is_within_roots(path)
 
 
 def _validate_input_path(input_path: str) -> str:
-    """Validate a conversion input path and return it resolved.
-
-    Accepts a regular file or an Esri File Geodatabase, which is a directory
-    with a ``.gdb`` suffix rather than a single file. Other directories are
-    rejected — no other supported input format is directory-based.
-    """
-    if not input_path.strip():
-        raise HTTPException(status_code=400, detail="input_path is required")
-    source = Path(input_path).expanduser()
-    # When an allowlist is configured, confine reads to those roots so a
-    # same-origin caller cannot probe arbitrary files. Checked BEFORE the
-    # existence test so out-of-root paths always get the same 403 — a 400/403
-    # split would otherwise leak whether a path outside the sandbox exists.
-    if not _is_within_roots(source):
-        raise HTTPException(
-            status_code=403,
-            detail="Path is outside the allowed conversion directories",
-        )
-    is_gdb_directory = source.is_dir() and source.suffix.lower() == ".gdb"
-    if not source.is_file() and not is_gdb_directory:
-        raise HTTPException(status_code=400, detail=f"Input file not found: {input_path}")
-    return str(source.resolve())
+    """Validate a conversion input path and return it resolved."""
+    return _sandbox_validate_input_path(input_path)
 
 
 def _validate_paths(input_path: str, output_path: str) -> tuple[str, str]:
     """Validate conversion input/output paths and return them normalized."""
-    resolved_input = _validate_input_path(input_path)
-    source = Path(resolved_input)
-    if not output_path.strip():
-        raise HTTPException(status_code=400, detail="output_path is required")
-    target = Path(output_path).expanduser()
-    # The input was already confined by _validate_input_path; the output (and
-    # the failure-cleanup unlink) must live under the same allowlisted roots.
-    # Checked BEFORE the existence test for the same reason as the input: a
-    # 400/403 split would leak whether a directory outside the sandbox exists.
-    if not _is_within_roots(target):
-        raise HTTPException(
-            status_code=403,
-            detail="Path is outside the allowed conversion directories",
-        )
-    if not target.parent.is_dir():
-        raise HTTPException(
-            status_code=400,
-            detail=f"Output folder does not exist: {target.parent}",
-        )
-    # Reading from and writing to the same file would truncate the input.
-    if source.resolve() == target.resolve():
-        raise HTTPException(
-            status_code=400,
-            detail="input_path and output_path must be different files",
-        )
-    # Return canonical paths so the subprocess and the failure-cleanup unlink
-    # operate on the same resolved paths the allowlist check approved.
-    return str(source.resolve()), str(target.resolve())
+    return _sandbox_validate_paths(input_path, output_path)
 
 
 def _job_update(job_id: str, **patch: Any) -> None:
@@ -479,9 +358,25 @@ def _job_update(job_id: str, **patch: Any) -> None:
     _JOB_MANAGER.update(job_id, **patch)
 
 
-def _append_job_message(job_id: str, message: str) -> None:
+def _is_diagnostic_line(message: str) -> bool:
+    """Return True if *message* looks like raw traceback or engine stderr."""
+    stripped = message.lstrip()
+    return (
+        stripped.startswith("Traceback (most recent call last):")
+        or stripped.startswith('File "')
+        or stripped.startswith("ERROR ")
+        or "Error:" in stripped
+        or "Exception:" in stripped
+    )
+
+
+def _append_job_message(job_id: str, message: str, *, broadcast: bool = True) -> None:
     """Append a progress line to a job message log."""
-    _JOB_MANAGER.append_message(job_id, message)
+    _JOB_MANAGER.append_message(
+        job_id,
+        message,
+        broadcast=broadcast and not _is_diagnostic_line(message),
+    )
 
 
 def _is_cancelled(job_id: str) -> bool:
@@ -580,6 +475,7 @@ def _run_conversion_job(
         if process.stdout is None:
             raise RuntimeError("Conversion subprocess stdout is unexpectedly None")
         try:
+            in_traceback = False
             for line in process.stdout:
                 line = line.rstrip("\r\n")
                 if not line:
@@ -592,7 +488,9 @@ def _run_conversion_job(
                 elif line.startswith(_ERROR_MARKER):
                     validation_error = line[len(_ERROR_MARKER) :]
                 else:
-                    _append_job_message(job_id, line)
+                    if line.lstrip().startswith("Traceback (most recent call last):"):
+                        in_traceback = True
+                    _append_job_message(job_id, line, broadcast=not in_traceback)
             returncode = process.wait()
         finally:
             watchdog.cancel()
@@ -940,6 +838,12 @@ def conversion_job(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@router.get("/jobs/{job_id}/stream")
+async def conversion_job_stream(job_id: str, request: Request):
+    """Stream live Server-Sent Events (SSE) progress updates for a conversion job."""
+    return _JOB_MANAGER.make_sse_response(job_id, request=request)
 
 
 @router.post("/jobs/{job_id}/cancel")

@@ -16,6 +16,7 @@ HTTP status codes.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -36,7 +37,7 @@ from pydantic import BaseModel
 from geolibre_server import vector_ops
 from geolibre_server.vector_ops import VectorInputTooLarge
 
-from .conversion import _is_within_roots
+from .fs_sandbox import validate_write_path
 
 router = APIRouter(prefix="/vector", tags=["vector"])
 logger = logging.getLogger(__name__)
@@ -64,6 +65,15 @@ class WriteVectorRequest(BaseModel):
     # Optional target table within a multi-layer GeoPackage. When omitted, a
     # GeoPackage with a single feature layer writes back to that layer.
     layer: Optional[str] = None
+    # Optimistic concurrency for the offline edit outbox: the SHA-256 (hex) of
+    # the file as the client last read it. When it no longer matches, nothing
+    # is written and the request fails with HTTP 409, so a change another
+    # program saved meanwhile is never overwritten unseen.
+    expected_sha256: Optional[str] = None
+    # GeoPackage only: write each feature's GeoJSON ``id`` as its row id (the
+    # table's FID column) instead of renumbering the rows, so row identities
+    # survive a save and later saves can match features to rows.
+    preserve_fids: bool = False
 
 
 @router.get("/status")
@@ -123,45 +133,8 @@ def vector_run(request: VectorToolRequest):
 
 
 def _validate_write_path(path: str) -> Path:
-    """Validate and normalize a write-back target path.
-
-    Write-back overwrites an existing local source file, so the path must already
-    exist, be writable, carry a supported extension, and — when the conversion
-    allowlist is configured — live under an allowed root.
-
-    Args:
-        path: The absolute local file path persisted on the layer's ``sourcePath``.
-
-    Returns:
-        The resolved, canonical target path.
-
-    Raises:
-        HTTPException: The path is empty, an unsupported format, missing, not
-            writable, or outside the allowlisted roots.
-    """
-    if not path or not path.strip():
-        raise HTTPException(status_code=400, detail="path is required")
-    target = Path(path).expanduser()
-    resolved = target.resolve()
-    # Confine writes (and the temp files beside the target) to the allowlisted
-    # roots BEFORE checking existence so callers cannot probe files outside
-    # GEOLIBRE_CONVERSION_ROOTS, and validate the extension on the resolved path
-    # so a symlink cannot bypass the format check.
-    if not _is_within_roots(resolved):
-        raise HTTPException(
-            status_code=403,
-            detail="Path is outside the allowed directories",
-        )
-    if resolved.suffix.lower() not in _WRITABLE_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Write-back is not supported for '{resolved.suffix}' files yet.",
-        )
-    if not resolved.is_file():
-        raise HTTPException(status_code=400, detail=f"Source file not found: {path}")
-    if not os.access(resolved, os.W_OK):
-        raise HTTPException(status_code=403, detail=f"Source file is not writable: {path}")
-    return resolved
+    """Validate and normalize a write-back target path."""
+    return validate_write_path(path, allowed_extensions=_WRITABLE_EXTENSIONS)
 
 
 def _build_wgs84_gdf(geojson: dict) -> Any:
@@ -180,7 +153,7 @@ def _build_wgs84_gdf(geojson: dict) -> Any:
     return gpd.GeoDataFrame.from_features(geojson["features"], crs=vector_ops.WGS84)
 
 
-def _atomic_write(target: Path, write: Any) -> None:
+def _atomic_write(target: Path, write: Any, before_replace: Any = None) -> None:
     """Write ``target`` atomically via a temp file beside it, then replace.
 
     ``write`` receives a temp :class:`Path` to write to; on success it is
@@ -193,6 +166,8 @@ def _atomic_write(target: Path, write: Any) -> None:
     Args:
         target: The destination path to replace.
         write: Callable ``(tmp_path) -> None`` that writes the temp file.
+        before_replace: Optional check run right before the replace (it may
+            raise to abort, leaving the target untouched).
     """
     tmpdir = tempfile.mkdtemp(dir=str(target.parent))
     try:
@@ -200,6 +175,8 @@ def _atomic_write(target: Path, write: Any) -> None:
         write(tmp)
         if target.exists():
             shutil.copymode(target, tmp)
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, target)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -212,12 +189,62 @@ def _write_geojson(target: Path, geojson: dict) -> int:
     return len(gdf)
 
 
+def _read_geoparquet_crs(target: Path) -> tuple[bool, Any]:
+    """Read a GeoParquet file's primary geometry CRS from Parquet footer metadata.
+
+    Avoids loading row groups or geometry columns into memory just to inspect
+    the CRS. Returns ``(True, crs)`` when the CRS was authoritatively determined
+    from the ``geo`` footer metadata (including ``None`` for omitted/null CRS),
+    or ``(False, None)`` when callers should fall back to ``geopandas.read_parquet``.
+    """
+    try:
+        import pyarrow.parquet as pq
+        import pyproj
+    except Exception:  # noqa: BLE001 - fall back when optional deps are absent
+        return False, None
+
+    try:
+        metadata = pq.read_metadata(str(target))
+        raw_geo = (metadata.metadata or {}).get(b"geo")
+        if not raw_geo:
+            return False, None
+        geo_meta = json.loads(raw_geo.decode("utf-8"))
+        if not isinstance(geo_meta, dict):
+            return False, None
+        primary_col = geo_meta.get("primary_column")
+        columns = geo_meta.get("columns")
+        if not isinstance(primary_col, str) or not isinstance(columns, dict):
+            return False, None
+        col_meta = columns.get(primary_col)
+        if not isinstance(col_meta, dict):
+            return False, None
+        if "crs" not in col_meta:
+            # Per the GeoParquet spec, an omitted CRS defaults to OGC:CRS84
+            # (WGS84 lon/lat), so no reprojection from EPSG:4326 is needed.
+            return True, None
+        crs_spec = col_meta["crs"]
+        if crs_spec is None:
+            return True, None
+        if isinstance(crs_spec, (dict, str)):
+            return True, pyproj.CRS.from_user_input(crs_spec)
+        return False, None
+    except Exception:  # noqa: BLE001 - fall back on malformed or non-standard metadata
+        return False, None
+
+
 def _reproject_to_existing_crs(gdf: Any, target: Path, *, is_parquet: bool = False) -> Any:
     """Reproject a WGS84 GeoDataFrame back into ``target``'s stored CRS when non-4326."""
-    gpd = vector_ops._import_geopandas()
-    head = gpd.read_parquet(str(target)) if is_parquet else gpd.read_file(str(target), rows=1)
-    if head.crs is not None and head.crs.to_epsg() != 4326:
-        return gdf.to_crs(head.crs)
+    crs: Any = None
+    if is_parquet:
+        resolved, crs = _read_geoparquet_crs(target)
+        if not resolved:
+            gpd = vector_ops._import_geopandas()
+            crs = gpd.read_parquet(str(target)).crs
+    else:
+        gpd = vector_ops._import_geopandas()
+        crs = gpd.read_file(str(target), rows=1).crs
+    if crs is not None and crs.to_epsg() != 4326:
+        return gdf.to_crs(crs)
     return gdf
 
 
@@ -236,29 +263,48 @@ def _write_geoparquet(target: Path, geojson: dict) -> int:
 
 
 _SHAPEFILE_STALE_INDEXES = (".qix", ".sbn", ".sbx")
-_SHAPEFILE_LOCKS_GUARD = threading.Lock()
 
 
-class _ShapefilePathLock:
-    """Weak-referenceable lock wrapper so idle per-path locks are reclaimed."""
+class _PathLock:
+    """Weak-referenceable re-entrant lock wrapper so idle per-path locks are reclaimed."""
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+
+    def __enter__(self) -> _PathLock:
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.lock.release()
 
 
-_SHAPEFILE_PATH_LOCKS: weakref.WeakValueDictionary[Path, _ShapefilePathLock] = (
-    weakref.WeakValueDictionary()
-)
+class _PathLockRegistry:
+    """Weak-referenced per-path lock registry keyed by resolved canonical path."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: weakref.WeakValueDictionary[Path, _PathLock] = weakref.WeakValueDictionary()
+
+    def acquire(self, target: Path) -> _PathLock:
+        resolved = target.resolve()
+        with self._guard:
+            holder = self._locks.get(resolved)
+            if holder is None:
+                holder = _PathLock()
+                self._locks[resolved] = holder
+            return holder
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._locks)
 
 
-def _shapefile_path_lock(target: Path) -> _ShapefilePathLock:
-    resolved = target.resolve()
-    with _SHAPEFILE_LOCKS_GUARD:
-        holder = _SHAPEFILE_PATH_LOCKS.get(resolved)
-        if holder is None:
-            holder = _ShapefilePathLock()
-            _SHAPEFILE_PATH_LOCKS[resolved] = holder
-        return holder
+_PATH_LOCKS = _PathLockRegistry()
+
+
+def _shapefile_path_lock(target: Path) -> _PathLock:
+    return _PATH_LOCKS.acquire(target)
 
 
 def _shapefile_flock_path(resolved_target: Path) -> Path:
@@ -295,92 +341,97 @@ def _write_shapefile(target: Path, geojson: dict) -> int:
                     lock_path = _shapefile_flock_path(resolved_target)
                     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
                     fd = os.open(lock_path, flags, 0o600)
-                    lock_file = os.fdopen(fd, "a+b")
+                    try:
+                        lock_file = os.fdopen(fd, "a+b")
+                    except BaseException:
+                        os.close(fd)
+                        raise
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             except OSError:
                 if lock_file is not None:
                     lock_file.close()
                     lock_file = None
 
-            # Discover existing sibling components case-insensitively so datasets
-            # with mixed-case stems or extensions (e.g. `foo.shp` + `Foo.DBF`) are
-            # backed up and replaced in place on case-sensitive filesystems. First
-            # reject ambiguous families where multiple distinct `.shp` primaries
-            # share the same lowercase stem (e.g. `roads.shp` and `Roads.shp`) so
-            # we can never overwrite or delete another dataset's components.
-            all_exts = {*_SHAPEFILE_SIDECARS, *_SHAPEFILE_STALE_INDEXES}
-            target_stem_lower = target.stem.lower()
-            existing_by_ext: dict[str, list[Path]] = {}
-            for child in target.parent.iterdir():
-                if (
-                    child.stem.lower() == target_stem_lower
-                    and child.suffix.lower() in all_exts
-                    and child.is_file()
-                ):
-                    existing_by_ext.setdefault(child.suffix.lower(), []).append(child)
-            primary_shps = existing_by_ext.get(".shp", [])
-            if len(primary_shps) > 1:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"Refusing to overwrite ambiguous shapefile '{target.name}': "
-                        "multiple case-variant .shp files share the same stem in this folder."
-                    ),
-                )
-
-            use_upper = target.suffix == ".SHP"
-            backups: list[tuple[Path, Path]] = []
-            created_new: list[Path] = []
             try:
-                for paths in existing_by_ext.values():
-                    for dst in paths:
-                        backup = Path(backup_dir) / dst.name
-                        shutil.copy2(dst, backup)
-                        backups.append((backup, dst))
+                # Discover existing sibling components case-insensitively so datasets
+                # with mixed-case stems or extensions (e.g. `foo.shp` + `Foo.DBF`) are
+                # backed up and replaced in place on case-sensitive filesystems. First
+                # reject ambiguous families where multiple distinct `.shp` primaries
+                # share the same lowercase stem (e.g. `roads.shp` and `Roads.shp`) so
+                # we can never overwrite or delete another dataset's components.
+                all_exts = {*_SHAPEFILE_SIDECARS, *_SHAPEFILE_STALE_INDEXES}
+                target_stem_lower = target.stem.lower()
+                existing_by_ext: dict[str, list[Path]] = {}
+                for child in target.parent.iterdir():
+                    if (
+                        child.stem.lower() == target_stem_lower
+                        and child.suffix.lower() in all_exts
+                        and child.is_file()
+                    ):
+                        existing_by_ext.setdefault(child.suffix.lower(), []).append(child)
+                primary_shps = existing_by_ext.get(".shp", [])
+                if len(primary_shps) > 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Refusing to overwrite ambiguous shapefile '{target.name}': "
+                            "multiple case-variant .shp files share the same stem in this folder."
+                        ),
+                    )
 
-                for ext in _SHAPEFILE_SIDECARS:
-                    src_sidecar = tmp_shp.with_suffix(ext)
-                    if not src_sidecar.exists():
-                        continue
-                    existing_matches = existing_by_ext.get(ext, [])
-                    if ext == ".shp":
-                        dst_sidecar = target
-                    elif existing_matches:
-                        dst_sidecar = existing_matches[0]
-                    else:
-                        dst_ext = ext.upper() if use_upper else ext
-                        dst_sidecar = target.with_suffix(dst_ext)
-                    existed = dst_sidecar.exists()
-                    if existed:
-                        shutil.copymode(dst_sidecar, src_sidecar)
-                    elif target.exists():
-                        shutil.copymode(target, src_sidecar)
-                    os.replace(src_sidecar, dst_sidecar)
-                    if not existed:
-                        created_new.append(dst_sidecar)
-                    # Remove any differently-cased duplicate of the same sidecar.
-                    for dup in existing_matches:
-                        if dup != dst_sidecar and dup.exists():
-                            dup.unlink()
+                use_upper = target.suffix == ".SHP"
+                backups: list[tuple[Path, Path]] = []
+                created_new: list[Path] = []
+                try:
+                    for paths in existing_by_ext.values():
+                        for dst in paths:
+                            backup = Path(backup_dir) / dst.name
+                            shutil.copy2(dst, backup)
+                            backups.append((backup, dst))
 
-                # Invalidate obsolete spatial indexes (any casing) so GDAL does not
-                # read stale bounding trees against the newly written geometries.
-                for idx_ext in _SHAPEFILE_STALE_INDEXES:
-                    for idx_path in existing_by_ext.get(idx_ext, []):
-                        if idx_path.exists():
-                            idx_path.unlink()
-            except BaseException:
-                for backup, dst in backups:
-                    try:
-                        os.replace(backup, dst)
-                    except OSError:
-                        pass
-                for created in created_new:
-                    try:
-                        created.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                raise
+                    for ext in _SHAPEFILE_SIDECARS:
+                        src_sidecar = tmp_shp.with_suffix(ext)
+                        if not src_sidecar.exists():
+                            continue
+                        existing_matches = existing_by_ext.get(ext, [])
+                        if ext == ".shp":
+                            dst_sidecar = target
+                        elif existing_matches:
+                            dst_sidecar = existing_matches[0]
+                        else:
+                            dst_ext = ext.upper() if use_upper else ext
+                            dst_sidecar = target.with_suffix(dst_ext)
+                        existed = dst_sidecar.exists()
+                        if existed:
+                            shutil.copymode(dst_sidecar, src_sidecar)
+                        elif target.exists():
+                            shutil.copymode(target, src_sidecar)
+                        os.replace(src_sidecar, dst_sidecar)
+                        if not existed:
+                            created_new.append(dst_sidecar)
+                        # Remove any differently-cased duplicate of the same sidecar.
+                        for dup in existing_matches:
+                            if dup != dst_sidecar and dup.exists():
+                                dup.unlink()
+
+                    # Invalidate obsolete spatial indexes (any casing) so GDAL does not
+                    # read stale bounding trees against the newly written geometries.
+                    for idx_ext in _SHAPEFILE_STALE_INDEXES:
+                        for idx_path in existing_by_ext.get(idx_ext, []):
+                            if idx_path.exists():
+                                idx_path.unlink()
+                except BaseException:
+                    for backup, dst in backups:
+                        try:
+                            os.replace(backup, dst)
+                        except OSError:
+                            pass
+                    for created in created_new:
+                        try:
+                            created.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
             finally:
                 if lock_file is not None:
                     try:
@@ -394,7 +445,47 @@ def _write_shapefile(target: Path, geojson: dict) -> int:
     return len(gdf)
 
 
-def _write_geopackage(target: Path, geojson: dict, layer: Optional[str]) -> tuple[int, str]:
+def _geopackage_fid_column(target: Path, table: str) -> str:
+    """Return the integer primary-key (FID) column of a GeoPackage table, or ``fid``."""
+    import sqlite3
+    from contextlib import closing
+
+    # A properly encoded file URI, so "?", "#" or "%" in a name stay literal.
+    uri = f"{target.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        quoted = '"' + table.replace('"', '""') + '"'
+        for row in conn.execute(f"PRAGMA table_info({quoted})"):
+            # table_info columns: cid, name, type, notnull, dflt_value, pk.
+            if row[5] == 1:
+                return str(row[1])
+    return "fid"
+
+
+def _with_feature_fids(gdf: Any, features: list[dict], fid_column: str) -> Any:
+    """Attach each feature's integer GeoJSON ``id`` as the ``fid_column`` column."""
+    fids = []
+    for feature in features:
+        fid = feature.get("id")
+        if isinstance(fid, bool) or not isinstance(fid, int) or fid <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="preserve_fids needs a positive integer id on every feature.",
+            )
+        fids.append(fid)
+    if len(set(fids)) != len(fids):
+        raise HTTPException(status_code=400, detail="preserve_fids got duplicate feature ids.")
+    gdf = gdf.copy()
+    gdf[fid_column] = fids
+    return gdf
+
+
+def _write_geopackage(
+    target: Path,
+    geojson: dict,
+    layer: Optional[str],
+    preserve_fids: bool = False,
+    expected_sha256: Optional[str] = None,
+) -> tuple[int, str]:
     """Overwrite one layer of a GeoPackage in place, preserving the others.
 
     Resolves the target table (the given ``layer``, or the sole feature layer of
@@ -447,6 +538,13 @@ def _write_geopackage(target: Path, geojson: dict, layer: Optional[str]) -> tupl
         )
 
     gdf = _build_wgs84_gdf(geojson)
+    write_options: dict[str, Any] = {}
+    if preserve_fids:
+        # GDAL's GPKG driver takes a column named like the FID column as the
+        # row id, so naming the FID column keeps both its name and its values.
+        fid_column = _geopackage_fid_column(target, target_layer)
+        gdf = _with_feature_fids(gdf, geojson["features"], fid_column)
+        write_options["FID"] = fid_column
     # The reader reprojects a non-WGS84 GeoPackage to WGS84 for display; reproject
     # the edits back into the stored CRS so the file keeps its original
     # projection. Reading one row is enough to recover the layer's CRS cheaply.
@@ -458,9 +556,15 @@ def _write_geopackage(target: Path, geojson: dict, layer: Optional[str]) -> tupl
     # so writing the single layer preserves the copy's sibling tables.
     def _write(tmp: Path) -> None:
         shutil.copy2(target, tmp)
-        gdf.to_file(tmp, layer=target_layer, driver="GPKG")
+        gdf.to_file(tmp, layer=target_layer, driver="GPKG", **write_options)
 
-    _atomic_write(target, _write)
+    # Check again right before replacing: another program may have saved the
+    # file while this one was being written (narrows the window to the replace).
+    _atomic_write(
+        target,
+        _write,
+        (lambda: _check_unchanged(target, expected_sha256)) if expected_sha256 else None,
+    )
     return len(gdf), target_layer
 
 
@@ -493,11 +597,56 @@ def vector_write(request: WriteVectorRequest):
             detail=f"Layer exceeds the {vector_ops.MAX_FEATURES}-feature limit",
         )
 
-    layer_name: Optional[str] = None
     ext = target.suffix.lower()
+    if request.preserve_fids and ext != ".gpkg":
+        raise HTTPException(status_code=400, detail="preserve_fids applies to GeoPackages only.")
+    with _source_write_lock(target):
+        if request.expected_sha256 is not None:
+            _check_unchanged(target, request.expected_sha256)
+        return _write_vector_source(request, target, ext)
+
+
+def _file_sha256(path: Path) -> str:
+    """Hex SHA-256 of a file's bytes, read in chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_unchanged(target: Path, expected_sha256: str) -> None:
+    """Raise HTTP 409 when ``target`` no longer has the bytes the client read."""
+    try:
+        current = _file_sha256(target)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"{target.name} was removed since it was read."
+        ) from exc
+    if current != expected_sha256.strip().lower():
+        raise HTTPException(
+            status_code=409,
+            detail=f"{target.name} changed since it was read. Read it again before saving.",
+        )
+
+
+def _source_write_lock(target: Path) -> _PathLock:
+    """One weak-referenced lock per resolved path so hash check and write stay atomic."""
+    return _PATH_LOCKS.acquire(target)
+
+
+def _write_vector_source(request: WriteVectorRequest, target: Path, ext: str) -> dict:
+    """Write ``request.geojson`` to ``target`` by format and describe the result."""
+    layer_name: Optional[str] = None
     try:
         if ext == ".gpkg":
-            count, layer_name = _write_geopackage(target, request.geojson, request.layer)
+            count, layer_name = _write_geopackage(
+                target,
+                request.geojson,
+                request.layer,
+                request.preserve_fids,
+                request.expected_sha256,
+            )
         elif ext == ".shp":
             count = _write_shapefile(target, request.geojson)
         elif ext == ".fgb":

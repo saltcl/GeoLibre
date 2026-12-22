@@ -1,7 +1,8 @@
 import { useAppStore } from "@geolibre/core";
+import type { MapEngine } from "@geolibre/map";
 import { cn } from "@geolibre/ui";
 import { Bug, Navigation } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import {
   createProjectedReadout,
@@ -12,11 +13,33 @@ import {
   type ProjectedReadout,
 } from "../../../lib/coordinate-format";
 import { formatAccuracy } from "../../../lib/gps-tracking";
+import { useDiagnosticsCounts } from "../../../lib/diagnostics";
+import { useMapCrsLabel } from "../../../hooks/useMapCrsLabel";
 
 export interface MobileStatusPillProps {
-  diagnosticsErrorCount: number;
-  diagnosticsWarningCount: number;
+  engineRef?: RefObject<MapEngine | null>;
   onOpenDiagnostics: () => void;
+}
+
+function MobileDiagnosticsButton({ onOpenDiagnostics }: { onOpenDiagnostics: () => void }) {
+  const { t } = useTranslation();
+  const { errorCount, warningCount } = useDiagnosticsCounts();
+  const diagnosticsCount = errorCount + warningCount;
+  if (diagnosticsCount <= 0) return null;
+  return (
+    <button
+      type="button"
+      onClick={onOpenDiagnostics}
+      aria-label={t("mobileShell.status.diagnosticsLabel", { count: diagnosticsCount })}
+      className={cn(
+        "inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded px-2 font-medium hover:bg-accent active:bg-accent",
+        errorCount > 0 ? "text-red-700 dark:text-red-300" : "text-amber-700 dark:text-amber-300",
+      )}
+    >
+      <Bug className="h-3.5 w-3.5" aria-hidden="true" />
+      <span>{diagnosticsCount}</span>
+    </button>
+  );
 }
 
 /**
@@ -29,14 +52,11 @@ export interface MobileStatusPillProps {
  * screens have no hovering pointer). Tapping the coordinate cycles
  * DD → DMS → DDM → UTM → MGRS → USNG → EPSG just like desktop StatusBar.
  */
-export function MobileStatusPill({
-  diagnosticsErrorCount,
-  diagnosticsWarningCount,
-  onOpenDiagnostics,
-}: MobileStatusPillProps) {
+export function MobileStatusPill({ engineRef, onOpenDiagnostics }: MobileStatusPillProps) {
   const { t } = useTranslation();
   const mapView = useAppStore((s) => s.mapView);
   const gpsStatus = useAppStore((s) => s.gpsStatus);
+  const mapCrsLabel = useMapCrsLabel(engineRef);
   const coordinateFormat = normalizeCoordinateFormat(
     useAppStore((s) => s.preferences.map.coordinateFormat),
   );
@@ -69,8 +89,6 @@ export function MobileStatusPill({
     projected: projected?.code === coordinateEpsgCode ? projected : null,
   });
 
-  const diagnosticsCount = diagnosticsErrorCount + diagnosticsWarningCount;
-
   return (
     <div
       data-testid="mobile-status-pill"
@@ -96,25 +114,21 @@ export function MobileStatusPill({
         </span>
       </button>
       <div className="flex shrink-0 items-center gap-1 pe-1">
+        <span
+          role="note"
+          aria-label={t("statusBar.mapCrsAria", {
+            crs: mapCrsLabel,
+            hint: t("statusBar.mapCrsHint"),
+          })}
+          className="block max-w-[8rem] truncate"
+          title={t("statusBar.mapCrsHint")}
+        >
+          {mapCrsLabel}
+        </span>
         <span>
           {t("statusBar.zoom")}: {mapView.zoom.toFixed(1)}
         </span>
-        {diagnosticsCount > 0 ? (
-          <button
-            type="button"
-            onClick={onOpenDiagnostics}
-            aria-label={t("mobileShell.status.diagnosticsLabel", { count: diagnosticsCount })}
-            className={cn(
-              "inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded px-2 font-medium hover:bg-accent active:bg-accent",
-              diagnosticsErrorCount > 0
-                ? "text-red-700 dark:text-red-300"
-                : "text-amber-700 dark:text-amber-300",
-            )}
-          >
-            <Bug className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{diagnosticsCount}</span>
-          </button>
-        ) : null}
+        <MobileDiagnosticsButton onOpenDiagnostics={onOpenDiagnostics} />
       </div>
     </div>
   );

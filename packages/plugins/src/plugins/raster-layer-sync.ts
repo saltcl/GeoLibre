@@ -1,3 +1,4 @@
+import { rasterMosaicOf } from "./raster-mosaic-manifest";
 import {
   applyGroupEffects,
   DEFAULT_LAYER_STYLE,
@@ -19,6 +20,96 @@ export const RASTER_SOURCE_KIND = "maplibre-gl-raster";
 // by path record it here, and it is mirrored onto the store layer as
 // `metadata.localFilePath` so it survives into the project file (issue #1463).
 const localRasterPaths = new Map<string, string>();
+
+// Store layer IDs of unauthorized local rasters intentionally deferred until
+// the user grants folder access via the desktop re-authorization prompt. Both
+// event-driven and final control-to-store sync preserve these records instead
+// of pruning them because they are not yet mounted in the raster control.
+const deferredRasterLayerIds = new Set<string>();
+let deferredRasterProjectGeneration: number | null = null;
+// Token-owned sets of store layer IDs whose full-restore resolution/mounting is
+// currently in flight. Each restore owns its own unique Symbol token so a stale
+// restore's release can never decrement or clear protection held by a newer
+// restore for the same layer ID.
+const pendingRestoreTokens = new Map<symbol, Set<string>>();
+
+function syncDeferredRasterGeneration(generation = useAppStore.getState().projectGeneration): void {
+  if (deferredRasterProjectGeneration !== null && deferredRasterProjectGeneration !== generation) {
+    deferredRasterLayerIds.clear();
+    pendingRestoreTokens.clear();
+  }
+  deferredRasterProjectGeneration = generation;
+}
+
+function isRasterLayerRestorePending(id: string): boolean {
+  for (const ids of pendingRestoreTokens.values()) {
+    if (ids.has(id)) return true;
+  }
+  return false;
+}
+
+/** Mark raster store layer IDs as awaiting desktop folder re-authorization. */
+export function markRasterLayersDeferred(ids: Iterable<string>): void {
+  syncDeferredRasterGeneration();
+  for (const id of ids) deferredRasterLayerIds.add(id);
+}
+
+/** Whether a raster store layer ID is currently deferred for the active project. */
+export function isRasterLayerDeferred(id: string): boolean {
+  syncDeferredRasterGeneration();
+  return deferredRasterLayerIds.has(id);
+}
+
+/** Clear one deferred raster layer ID once restored or explicitly removed. */
+export function clearDeferredRasterLayerId(id: string): void {
+  deferredRasterLayerIds.delete(id);
+}
+
+/** Clear all deferred and in-flight restore raster layer IDs (project reset / panel close). */
+export function clearAllDeferredRasterLayerIds(): void {
+  deferredRasterLayerIds.clear();
+  pendingRestoreTokens.clear();
+  deferredRasterProjectGeneration = null;
+}
+
+/**
+ * Protect store layer IDs whose full-restore resolution/mounting is currently
+ * in flight, returning an ownership token that only releases this restore's
+ * own mark.
+ */
+export function markRasterLayersRestorePending(ids: Iterable<string>): symbol {
+  syncDeferredRasterGeneration();
+  const token = Symbol("raster-restore-pending");
+  const set = new Set(ids);
+  if (set.size > 0) {
+    pendingRestoreTokens.set(token, set);
+  }
+  return token;
+}
+
+/** Release in-flight restore protection owned by `token`. */
+export function unmarkRasterLayersRestorePending(token: symbol): void {
+  pendingRestoreTokens.delete(token);
+}
+
+/**
+ * Whether an error from a desktop local raster reader indicates a confirmed
+ * Tauri filesystem-scope denial (such as a symlink target escaping an
+ * authorized folder) rather than a missing/deleted file or generic denial.
+ */
+export function isLocalScopeDeniedError(error: unknown): boolean {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === "SCOPE_DENIED" || code === "SCOPE_RESTART_REQUIRED") {
+      return true;
+    }
+  }
+  const message = (error instanceof Error ? error.message : String(error ?? "")).trim();
+  if (/^\[(SCOPE_DENIED|SCOPE_RESTART_REQUIRED)\]/.test(message)) {
+    return true;
+  }
+  return /outside the authorized filesystem scope|explicitly forbidden/i.test(message);
+}
 
 /**
  * Record (or, with `undefined`, forget) the absolute path a File-backed raster
@@ -156,6 +247,8 @@ export function isRasterControlStoreLayer(layer: GeoLibreLayer): boolean {
 export function isUnsavableLocalRaster(layer: GeoLibreLayer, canReloadPaths: boolean): boolean {
   if (!isRasterControlStoreLayer(layer) || layer.metadata.rasterSource !== "file") return false;
   if (typeof layer.source.url === "string" && layer.source.url) return false;
+  // A virtual mosaic's tile list is saved with the layer.
+  if (rasterMosaicOf(layer.metadata)) return false;
   const path = layer.metadata.localFilePath;
   return !(canReloadPaths && typeof path === "string" && path.length > 0);
 }
@@ -245,6 +338,7 @@ export function createRasterStoreLayer(
       // The visualization state is persisted so restoreRasterLayers can
       // replay URL-backed rasters when a saved project is reopened.
       rasterSource: localFilePath ? "file" : info.source.kind,
+      rasterRenderEngine: options.engine ?? "maplibre-gl-raster",
       rasterState: serializableRasterState(info.state),
       // Band metadata powers the symbology panel's band / RGB pickers. Known
       // only once the GeoTIFF header loads (null until then). The Map is
@@ -315,6 +409,7 @@ const CONTROL_METADATA_KEYS: ReadonlySet<string> = new Set([
   "nativeLayerIds",
   "panelCollapsed",
   "rasterOverlayMode",
+  "rasterRenderEngine",
   "rasterSource",
   "rasterState",
   "bandCount",
@@ -350,9 +445,22 @@ export function syncRasterLayersToStoreWithOptions(
 
   syncingLayersToStore = true;
   try {
+    syncDeferredRasterGeneration();
+    // Drop any deferred ID whose store layer was explicitly removed by the user.
+    const currentStoreIds = new Set(useAppStore.getState().layers.map((layer) => layer.id));
+    for (const id of [...deferredRasterLayerIds]) {
+      if (!currentStoreIds.has(id) || infoIds.has(id)) {
+        deferredRasterLayerIds.delete(id);
+      }
+    }
+
     for (const storeLayer of useAppStore.getState().layers) {
       if (!isRasterControlStoreLayer(storeLayer)) continue;
-      if (!infoIds.has(storeLayer.id)) {
+      if (
+        !infoIds.has(storeLayer.id) &&
+        !deferredRasterLayerIds.has(storeLayer.id) &&
+        !isRasterLayerRestorePending(storeLayer.id)
+      ) {
         useAppStore.getState().removeLayer(storeLayer.id);
       }
     }
@@ -386,8 +494,14 @@ export function syncRasterLayersToStoreWithOptions(
           preserved[key] = existing.metadata[key];
         }
       }
-      const metadata =
+      const merged =
         Object.keys(preserved).length > 0 ? { ...layer.metadata, ...preserved } : layer.metadata;
+      // A virtual mosaic's file is only its tile list, so tools must not read it as raster bytes.
+      let metadata = merged;
+      if (rasterMosaicOf(merged) && "localBytesUrl" in merged) {
+        const { localBytesUrl: _tileList, ...withoutBytes } = merged;
+        metadata = withoutBytes;
+      }
       const stacAssetAccess = preserved[STAC_ASSET_ACCESS_METADATA_KEY] as
         | ReturnType<typeof stacAssetAccessFromLayer>
         | undefined;
@@ -599,6 +713,7 @@ const SYNCED_RASTER_STATE_KEYS = [
   "nodata",
   "stretch",
   "gamma",
+  "resampling",
 ] as const;
 
 /**
@@ -820,6 +935,9 @@ export function savedRasterState(layer: GeoLibreLayer): Partial<RasterLayerState
     candidate.stretch === "sqrt"
   ) {
     state.stretch = candidate.stretch;
+  }
+  if (candidate.resampling === "nearest" || candidate.resampling === "linear") {
+    state.resampling = candidate.resampling;
   }
 
   return state;

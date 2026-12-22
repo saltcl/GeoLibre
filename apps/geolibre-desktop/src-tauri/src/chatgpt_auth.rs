@@ -41,7 +41,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tauri::Manager;
 
-use super::{guarded_async_client_builder, secure_store};
+use super::{guarded_http::guarded_async_client_builder, secure_store};
 
 /// The OpenAI sign-in service (the id token's issuer).
 const ISSUER: &str = "https://auth.openai.com";
@@ -76,6 +76,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// The callback request line and headers are small.
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
+/// Ceiling for OpenAI OAuth and OpenID discovery/JWKS JSON responses.
+const MAX_AUTH_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// The keychain entry holding the refresh and id tokens.
 const KEYCHAIN_ACCOUNT: &str = "chatgpt.signIn";
 /// The registration, in the app config folder.
@@ -683,11 +685,21 @@ async fn form_post(url: &str, params: &[(&str, &str)]) -> Result<(u16, Vec<u8>),
         .await
         .map_err(|e| format!("Can't reach OpenAI: {}", e.without_url()))?;
     let status = response.status().as_u16();
-    let body = response
-        .bytes()
+    let body = crate::http_body::read_limited_response_body(response, MAX_AUTH_RESPONSE_BYTES)
         .await
-        .map_err(|e| format!("Can't read OpenAI's reply: {}", e.without_url()))?;
-    Ok((status, body.to_vec()))
+        .map_err(|e| format!("Can't read OpenAI's reply: {e}"))?;
+    Ok((status, body))
+}
+
+async fn form_post_status(url: &str, params: &[(&str, &str)]) -> Result<u16, String> {
+    let response = client()?
+        .post(url)
+        .timeout(AUTH_TIMEOUT)
+        .form(params)
+        .send()
+        .await
+        .map_err(|e| format!("Can't reach OpenAI: {}", e.without_url()))?;
+    Ok(response.status().as_u16())
 }
 
 async fn get_json(url: &str) -> Result<Value, String> {
@@ -703,10 +715,9 @@ async fn get_json(url: &str) -> Result<Value, String> {
             response.status().as_u16()
         ));
     }
-    let body = response
-        .bytes()
+    let body = crate::http_body::read_limited_response_body(response, MAX_AUTH_RESPONSE_BYTES)
         .await
-        .map_err(|e| format!("Can't read OpenAI's reply: {}", e.without_url()))?;
+        .map_err(|e| format!("Can't read OpenAI's reply: {e}"))?;
     serde_json::from_slice(&body).map_err(|_| "OpenAI's reply isn't JSON".to_string())
 }
 
@@ -757,7 +768,7 @@ async fn revoke(client_id: &str, refresh_token: &str) -> bool {
         return false;
     };
     for attempt in 0..3 {
-        match form_post(
+        match form_post_status(
             &endpoint,
             &[
                 ("token", refresh_token),
@@ -767,18 +778,14 @@ async fn revoke(client_id: &str, refresh_token: &str) -> bool {
         )
         .await
         {
-            Ok((status, _)) if (200..300).contains(&status) => return true,
+            Ok(status) if (200..300).contains(&status) => return true,
             // Retry server errors only.
-            Ok((status, _)) if status < 500 => return false,
-            _ if attempt < 2 => tokio_sleep(Duration::from_millis(500 << attempt)).await,
+            Ok(status) if status < 500 => return false,
+            _ if attempt < 2 => tokio::time::sleep(Duration::from_millis(500 << attempt)).await,
             _ => {}
         }
     }
     false
-}
-
-async fn tokio_sleep(duration: Duration) {
-    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -948,18 +955,20 @@ async fn ensure_loaded(session: &mut Session, app: &tauri::AppHandle) -> Result<
         return Ok(());
     }
     let dir = config_dir(app)?;
-    let reg = read_registration(&dir);
-    let mut tokens = None;
-    if let Some(reg) = reg.as_ref().filter(|r| r.signed_in) {
-        let reg = reg.clone();
-        // A locked or missing keychain reads as signed out here; the
-        // registration stays for the next sign-in.
-        tokens = tauri::async_runtime::spawn_blocking(move || keychain_load(&reg))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-    }
+    let load_dir = dir.clone();
+    // A locked or missing keychain reads as signed out here; the registration
+    // stays for the next sign-in. Run both the disk read and keychain lookup on
+    // a blocking worker so neither stalls a Tokio async thread.
+    let (reg, tokens) = tauri::async_runtime::spawn_blocking(move || {
+        let reg = read_registration(&load_dir);
+        let tokens = reg
+            .as_ref()
+            .filter(|r| r.signed_in)
+            .and_then(|r| keychain_load(r).ok().flatten());
+        (reg, tokens)
+    })
+    .await
+    .unwrap_or((None, None));
     session.in_keychain = tokens.is_some();
     session.reg = reg.map(|mut r| {
         r.signed_in = tokens.is_some();
@@ -1266,6 +1275,7 @@ async fn finish(
         }
         let dir = session.dir.clone().ok_or("No config folder")?;
         // What the keychain held before, to put back if this sign-in isn't kept.
+        let previous_reg = session.reg.clone();
         let previous = session
             .reg
             .clone()
@@ -1287,9 +1297,31 @@ async fn finish(
             return Err("The sign-in was cancelled.".to_string());
         }
         // The grant is revoked when this fails, so the keychain must not keep it.
-        if let Err(e) = write_registration(&dir, Some(&reg)) {
+        let write_dir = dir.clone();
+        let write_reg = reg.clone();
+        let write_result = tauri::async_runtime::spawn_blocking(move || {
+            write_registration(&write_dir, Some(&write_reg))
+        })
+        .await
+        .map_err(|e| format!("Can't save the sign-in: {e}"))
+        .and_then(|res| res);
+        if let Err(e) = write_result {
             restore_keychain(previous).await;
             return Err(e);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let restore_dir = dir.clone();
+            let rollback_result = tauri::async_runtime::spawn_blocking(move || {
+                write_registration(&restore_dir, previous_reg.as_ref())
+            })
+            .await
+            .map_err(|e| format!("Could not roll back the cancelled sign-in: {e}"))
+            .and_then(|res| res);
+            restore_keychain(previous).await;
+            if let Err(e) = rollback_result {
+                return Err(e);
+            }
+            return Err("The sign-in was cancelled.".to_string());
         }
         // No await from here on: the checks above and the install are one step
         // under the session lock.
@@ -1369,12 +1401,17 @@ pub async fn chatgpt_sign_in_start(
     if let Some(err) = cleanup_err {
         return Err(err);
     }
-    let host = host_id(&dir)?;
-    let (listener, port) = TcpListener::bind(("127.0.0.1", PORT))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .and_then(|l| l.local_addr().map(|a| (l, a.port())))
-        .map_err(|e| format!("Can't start the sign-in listener: {e}"))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let (host, listener, port) = tauri::async_runtime::spawn_blocking(move || {
+        let host = host_id(&dir)?;
+        let (listener, port) = TcpListener::bind(("127.0.0.1", PORT))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+            .and_then(|l| l.local_addr().map(|a| (l, a.port())))
+            .map_err(|e| format!("Can't start the sign-in listener: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok::<_, String>((host, listener, port))
+    })
+    .await
+    .map_err(|e| format!("Can't start the sign-in: {e}"))??;
     let pending = Pending {
         redirect_uri: format!("http://127.0.0.1:{port}/auth/callback"),
         verifier: random_token()?,
@@ -1904,5 +1941,54 @@ mod tests {
         assert_eq!(request_target(&mut post, &cancel, deadline), None);
         let mut cut: &[u8] = b"GET /auth/callback HTTP/1.1\r\n";
         assert_eq!(request_target(&mut cut, &cancel, deadline), None);
+    }
+
+    #[tokio::test]
+    async fn auth_http_helpers_reject_oversized_response_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let padding = "z".repeat((MAX_AUTH_RESPONSE_BYTES as usize) + 64);
+        let oversized_body = format!(r#"{{"padding":"{padding}"}}"#);
+        let small_body = r#"{"ok":true}"#.to_string();
+
+        let server = std::thread::spawn(move || {
+            for body in [
+                oversized_body.clone(),
+                oversized_body.clone(),
+                oversized_body,
+                small_body,
+            ] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                }
+            }
+        });
+
+        let post_err = form_post(&format!("http://{addr}/token"), &[("k", "v")])
+            .await
+            .expect_err("oversized form_post response must be rejected");
+        assert!(post_err.contains("download limit"), "{post_err}");
+
+        let status = form_post_status(&format!("http://{addr}/revoke"), &[("token", "t")])
+            .await
+            .expect("status-only revocation check must succeed without reading oversized body");
+        assert_eq!(status, 200);
+
+        let get_err = get_json(&format!("http://{addr}/jwks"))
+            .await
+            .expect_err("oversized get_json response must be rejected");
+        assert!(get_err.contains("download limit"), "{get_err}");
+
+        let ok_val = get_json(&format!("http://{addr}/ok")).await.unwrap();
+        assert_eq!(ok_val["ok"], json!(true));
+
+        server.join().unwrap();
     }
 }

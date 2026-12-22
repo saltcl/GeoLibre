@@ -31,6 +31,24 @@ import {
 const VECTOR_TILE_SAMPLE_TIMEOUT_MS = 6000;
 
 /**
+ * Expected signature of a transient live hover-preview (or its restore) write
+ * issued by `VectorSymbologySection`. `useStylePanelDrafts` skips re-seeding
+ * drafts ONLY when the incoming layer style matches this exact signature, so
+ * any intervening Undo or external edit still re-seeds drafts immediately.
+ */
+interface StylePreviewSignature {
+  layerId: string;
+  colorRamp: string;
+  stopsJson: string;
+}
+
+let expectedStylePreviewSignature: StylePreviewSignature | null = null;
+
+export function setExpectedStylePreviewSignature(sig: StylePreviewSignature | null): void {
+  expectedStylePreviewSignature = sig;
+}
+
+/**
  * Per-layer draft state for the Style panel: the unapplied vector symbology
  * and extrusion edits, the insert-below selection, the attribute samples that
  * classification and proportional sizing read for tiled layers, and the
@@ -155,6 +173,23 @@ export function useStylePanelDrafts(
       return;
     }
 
+    if (
+      expectedStylePreviewSignature &&
+      expectedStylePreviewSignature.layerId === layer.id &&
+      draftLayerId === layer.id &&
+      styleValue(layer.style, "vectorStyleColorRamp") === expectedStylePreviewSignature.colorRamp &&
+      JSON.stringify(styleValue(layer.style, "vectorStyleStops")) ===
+        expectedStylePreviewSignature.stopsJson
+    ) {
+      // Consume once so any subsequent committed change (e.g. Undo on extrusion
+      // scale) still re-seeds drafts cleanly.
+      expectedStylePreviewSignature = null;
+      return;
+    }
+    if (expectedStylePreviewSignature?.layerId === layer.id) {
+      expectedStylePreviewSignature = null;
+    }
+
     setDraftLayerId(layer.id);
     setDraftBeforeId(layer.beforeId ?? "");
     setDraftColorExpression(styleValue(layer.style, "extrusionColorExpression"));
@@ -198,6 +233,7 @@ export function useStylePanelDrafts(
     setDraftAdvancedExtrusionEnabled(styleValue(layer.style, "extrusionAdvancedStyleEnabled"));
     setVectorStyleError(null);
     setExtrusionError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on layer identity and synced style fields so unrelated layer patches do not reset drafts
   }, [
     layer?.beforeId,
     layer?.id,
@@ -358,6 +394,7 @@ export function useStylePanelDrafts(
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the specific layer fields that affect vector property value loading
   }, [
     draftLayerId,
     draftVectorStyleMode,
@@ -368,6 +405,7 @@ export function useStylePanelDrafts(
     layer?.style.proportionalSizeEnabled,
     layer?.style.proportionalSizeProperty,
     layer?.type,
+    mapControllerRef,
   ]);
 
   useEffect(() => {
@@ -395,6 +433,7 @@ export function useStylePanelDrafts(
         values,
       ),
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on layer.id, layer.geojson, and layer.metadata.sourceKind rather than the whole layer object
   }, [
     draftVectorStyleClassCount,
     draftVectorStyleClassificationScheme,

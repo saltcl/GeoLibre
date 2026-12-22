@@ -22,7 +22,19 @@
  * geometry can be tested without a network.
  */
 
+import { curvatureDrop, resolveCurvature, type CurvatureOptions } from "./earth-curvature";
+import {
+  createTileTerrainProvider,
+  decodeTerrariumElevation,
+  decodeTerrariumRgba,
+  TerrainSourceError,
+  type DecodedElevationTile,
+  type TerrainElevationProvider,
+  type TerrainElevationSourceMetadata,
+} from "./terrain-source";
 import type { ViewshedWorkerRequest, ViewshedWorkerResponse } from "./terrain-viewshed.worker";
+
+export { decodeTerrariumElevation, decodeTerrariumRgba };
 
 /** The Terrarium terrain tiles the map's terrain control already uses. */
 export const TERRARIUM_TILE_URL =
@@ -32,36 +44,6 @@ export const TERRARIUM_TILE_URL =
 export const TERRARIUM_TILE_SIZE = 256;
 export const TERRARIUM_MAX_ZOOM = 15;
 
-/**
- * Decode a Terrarium RGB triple to elevation in metres.
- *
- * Terrarium packs elevation as `(R * 256 + G + B / 256) - 32768`, which covers
- * -32768 to +32768 m at 1/256 m precision.
- */
-export function decodeTerrariumElevation(r: number, g: number, b: number): number {
-  return r * 256 + g + b / 256 - 32768;
-}
-
-/**
- * Decode a tile's RGBA bytes into elevations.
- *
- * Takes the dimensions as arguments rather than reading them from the source
- * image, so a caller cannot accidentally size the output from an ImageBitmap it
- * has already closed.
- */
-export function decodeTerrariumRgba(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-): Float32Array {
-  const elevations = new Float32Array(width * height);
-  for (let i = 0; i < elevations.length; i += 1) {
-    const offset = i * 4;
-    elevations[i] = decodeTerrariumElevation(data[offset], data[offset + 1], data[offset + 2]);
-  }
-  return elevations;
-}
-
 /** An elevation grid in EPSG:4326, row 0 at the north edge. */
 export interface TerrainDem {
   width: number;
@@ -70,6 +52,28 @@ export interface TerrainDem {
   values: Float32Array;
   /** Geographic bounds as [west, south, east, north]. */
   bbox: [number, number, number, number];
+  /** Terrain encoding and source template/identifier used to assemble this grid. */
+  elevationSource?: TerrainElevationSourceMetadata;
+  /** Slippy-map zoom used to fetch the terrain tiles. */
+  terrainZoom?: number;
+  /**
+   * Tile coverage used to assemble this grid. A tile counts as loaded only
+   * when it decoded at the expected size, was written into the mosaic, and
+   * contains at least one finite elevation value.
+   */
+  terrainTiles?: {
+    loaded: number;
+    requested: number;
+  };
+  /**
+   * Nominal grid spacing the analysis assumes (`2R / (n - 1)`), in metres per cell.
+   * Crop edges snap to the nearest source pixel, so true ground spacing can differ by
+   * up to about one source pixel at each edge.
+   */
+  samplingResolutionMeters?: {
+    x: number;
+    y: number;
+  };
 }
 
 /** Metres per degree of latitude, near enough for a local viewshed. */
@@ -92,18 +96,23 @@ export function metersToLatDegrees(meters: number): number {
  *
  * Aims for roughly {@link TARGET_GRID_SPAN} pixels across the analysed square:
  * enough detail for a ridge to block a line of sight, small enough that both
- * the tile fetch and the line walk stay interactive. The walk is O(n³) in the
- * grid's side length -- a ray of up to n steps for each of n² cells -- so the
- * span, not the requested radius, is what bounds the cost.
+ * the tile fetch and the O(n²) perimeter ray cast stay interactive.
  */
 export const TARGET_GRID_SPAN = 512;
 
-export function zoomForRadius(radiusMeters: number, lat: number): number {
-  // Ground resolution of a Terrarium pixel at zoom z and latitude lat.
+export function zoomForRadius(
+  radiusMeters: number,
+  lat: number,
+  maxZoom = TERRARIUM_MAX_ZOOM,
+  tileSize = TERRARIUM_TILE_SIZE,
+): number {
+  // Ground resolution of one tile pixel at zoom z and latitude lat.
   const resolutionAtZoom = (z: number) =>
-    (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, z);
+    (156543.03392 * (TERRARIUM_TILE_SIZE / tileSize) * Math.cos((lat * Math.PI) / 180)) /
+    Math.pow(2, z);
   const wanted = (radiusMeters * 2) / TARGET_GRID_SPAN;
-  for (let z = TERRARIUM_MAX_ZOOM; z >= 0; z -= 1) {
+  const clampedMax = Math.max(0, Math.min(22, Math.floor(maxZoom)));
+  for (let z = clampedMax; z >= 0; z -= 1) {
     if (resolutionAtZoom(z) >= wanted) return z;
   }
   return 0;
@@ -147,11 +156,15 @@ export interface ViewshedResult {
 /**
  * Compute which cells of a DEM are visible from an observer.
  *
- * Walks a straight line from the observer to each cell, tracking the greatest
- * slope seen so far; a cell is visible when its own slope from the observer
- * exceeds every slope along the way. This is the standard R3-style line-of-sight
- * — exact per ray, and simple enough to reason about, at the cost of resampling
- * the same near-observer cells for many rays.
+ * Uses an O(n²) R2-style perimeter ray-casting horizon algorithm: casts a ray
+ * from the observer to every cell along all four outer edges of the DEM and
+ * maintains a running maximum horizon slope along each ray. A cell along a ray
+ * is marked visible when its slope from the observer strictly exceeds the
+ * running maximum slope seen so far on that ray (so a cell exactly grazing the
+ * horizon line is hidden). Because interior cells are evaluated along their
+ * enclosing perimeter ray rather than an independent O(n³) per-target ray,
+ * diagonal grazing edges can differ slightly from an R3 per-target march while
+ * keeping full interior grid coverage in O(n²) time.
  *
  * The grid is treated as uniform in latitude, while its rows come from tiles
  * uniform in Web Mercator Y. The crop compensates when locating the window
@@ -159,20 +172,28 @@ export interface ViewshedResult {
  * the whole grid, so a tall square at high latitude carries a small north-south
  * stretch. At the radii this is capped to it stays well under a cell.
  *
- * Earth curvature and refraction are **not** modelled. Over the radii this is
- * capped to (50 km) curvature drop reaches ~180 m, which matters for a
- * long-range radio study but not for the "what can I see from this overlook"
- * question this answers. The Whitebox tool remains the rigorous option.
+ * Earth curvature and atmospheric refraction are modelled by default (issue
+ * #3530): every elevation is lowered by `d²(1 - k) / 2R` before its slope is
+ * taken, exactly as the line of sight does (`earth-curvature.ts`). At the
+ * 50 km radius cap the drop reaches ~170 m, enough to hide a whole valley
+ * floor a flat-Earth walk would call visible. Pass `{ curvature: false }` for
+ * the flat-Earth answer.
  *
  * @param dem - The elevation grid to analyse.
  * @param observer - Position and height above ground.
  * @param radiusMeters - Ignore cells beyond this distance, or 0 for no limit.
+ * @param options - The curvature model: on/off, refraction coefficient and
+ *   Earth radius.
  */
 export function computeViewshed(
   dem: TerrainDem,
   observer: ViewshedObserver,
   radiusMeters = 0,
+  options: CurvatureOptions = {},
 ): ViewshedResult {
+  const { curvature, refractionCoefficient, earthRadiusMeters } = resolveCurvature(options);
+  const drop = (distance: number): number =>
+    curvature ? curvatureDrop(distance, refractionCoefficient, earthRadiusMeters) : 0;
   const { width, height, values, bbox } = dem;
   const [west, south, east, north] = bbox;
   const visible = new Uint8Array(width * height);
@@ -182,7 +203,17 @@ export function computeViewshed(
   const row = Math.round(((north - observer.lat) / (north - south)) * (height - 1));
   const clampedCol = Math.min(width - 1, Math.max(0, col));
   const clampedRow = Math.min(height - 1, Math.max(0, row));
-  const groundMeters = values[clampedRow * width + clampedCol] ?? 0;
+  const groundMeters = values[clampedRow * width + clampedCol] ?? NaN;
+  if (!Number.isFinite(groundMeters)) {
+    return {
+      width,
+      height,
+      visible,
+      bbox,
+      observerGroundMeters: NaN,
+      visibleCells: 0,
+    };
+  }
   const eyeMeters = groundMeters + observer.heightMeters;
 
   // Cell size in metres, so slopes compare like with like on both axes.
@@ -202,41 +233,45 @@ export function computeViewshed(
   };
   markVisible(clampedRow * width + clampedCol);
 
-  for (let targetRow = 0; targetRow < height; targetRow += 1) {
-    for (let targetCol = 0; targetCol < width; targetCol += 1) {
-      if (targetRow === clampedRow && targetCol === clampedCol) continue;
+  const castRay = (endCol: number, endRow: number): void => {
+    const dCol = endCol - clampedCol;
+    const dRow = endRow - clampedRow;
+    const steps = Math.max(Math.abs(dCol), Math.abs(dRow));
+    if (steps === 0) return;
 
-      const dCol = targetCol - clampedCol;
-      const dRow = targetRow - clampedRow;
-      const groundDistance = Math.hypot(dCol * cellLonMeters, dRow * cellLatMeters);
-      if (radiusMeters > 0 && groundDistance > radiusMeters) continue;
+    let maxSlope = -Infinity;
+    for (let step = 1; step <= steps; step += 1) {
+      const t = step / steps;
+      const sampleCol = Math.round(clampedCol + dCol * t);
+      const sampleRow = Math.round(clampedRow + dRow * t);
+      const distance = Math.hypot(
+        (sampleCol - clampedCol) * cellLonMeters,
+        (sampleRow - clampedRow) * cellLatMeters,
+      );
+      if (radiusMeters > 0 && distance > radiusMeters) break;
+      if (distance <= 0) continue;
 
-      // Step along the ray one cell at a time on its dominant axis.
-      const steps = Math.max(Math.abs(dCol), Math.abs(dRow));
-      let maxSlope = -Infinity;
-      let blocked = false;
-      for (let step = 1; step < steps; step += 1) {
-        const t = step / steps;
-        const sampleCol = Math.round(clampedCol + dCol * t);
-        const sampleRow = Math.round(clampedRow + dRow * t);
-        const elevation = values[sampleRow * width + sampleCol];
-        if (elevation === undefined) continue;
-        const distance = Math.hypot(
-          (sampleCol - clampedCol) * cellLonMeters,
-          (sampleRow - clampedRow) * cellLatMeters,
-        );
-        if (distance <= 0) continue;
-        const slope = (elevation - eyeMeters) / distance;
-        if (slope > maxSlope) maxSlope = slope;
-      }
+      const idx = sampleRow * width + sampleCol;
+      const elevation = values[idx];
+      if (elevation === undefined || !Number.isFinite(elevation)) continue;
 
-      const targetElevation = values[targetRow * width + targetCol];
-      if (targetElevation === undefined || groundDistance <= 0) continue;
-      const targetSlope = (targetElevation - eyeMeters) / groundDistance;
+      const slope = (elevation - drop(distance) - eyeMeters) / distance;
       // Strictly greater: a cell exactly on the horizon line is grazed, not seen.
-      blocked = targetSlope <= maxSlope;
-      if (!blocked) markVisible(targetRow * width + targetCol);
+      if (slope > maxSlope) {
+        maxSlope = slope;
+        markVisible(idx);
+      }
     }
+  };
+
+  // Cast rays to all four perimeter edges so every interior cell is visited in O(n^2) total steps.
+  for (let targetCol = 0; targetCol < width; targetCol += 1) {
+    castRay(targetCol, 0);
+    if (height > 1) castRay(targetCol, height - 1);
+  }
+  for (let targetRow = 1; targetRow < height - 1; targetRow += 1) {
+    castRay(0, targetRow);
+    if (width > 1) castRay(width - 1, targetRow);
   }
 
   return {
@@ -272,12 +307,8 @@ export function viewshedToRgba(
 
 // --- Tile assembly (browser) -----------------------------------------------
 
-/** A Terrarium tile decoded to elevations. */
-export interface DecodedTile {
-  width: number;
-  height: number;
-  values: Float32Array;
-}
+/** A decoded elevation tile. */
+export type DecodedTile = DecodedElevationTile;
 
 /**
  * Fetch one Terrarium PNG tile and decode it to elevations via an offscreen
@@ -364,29 +395,51 @@ export interface AssembleTerrainDemOptions {
   signal?: AbortSignal;
   /** Override the tile template (tests, or a self-hosted terrain source). */
   tileUrl?: string;
+  /**
+   * Configurable elevation provider (3D terrain COG, project layer, local/remote
+   * COG, custom XYZ Terrain-RGB/Terrarium, or WMTS). Takes precedence over
+   * `tileUrl` when provided.
+   */
+  terrainSource?: TerrainElevationProvider;
 }
 
 /**
- * Fetch and stitch Terrarium tiles into one elevation grid covering a radius
+ * Fetch and stitch terrain tiles into one elevation grid covering a radius
  * around a point.
  *
- * Tiles that fail to load leave their cells at 0 rather than aborting the whole
- * assembly: a viewshed with one missing tile is degraded but still useful,
- * while a hard failure would make a transient network error look like the
- * feature is broken. The returned grid is cropped to the requested square, so
- * the result is not padded out to tile boundaries.
+ * When a custom {@link TerrainElevationProvider} is supplied, missing tiles
+ * leave `NaN` cells so partial DEMs (such as local COGs) never invent sea-level
+ * ground outside their footprint. With the default Terrarium path, failed tiles
+ * leave 0 so transient network errors degrade gracefully. The returned grid is
+ * cropped to the requested square, so the result is not padded out to tile
+ * boundaries.
  *
- * @returns The DEM, or null when no tile could be loaded at all.
+ * @returns The DEM, or null when no finite terrain could be loaded at all.
  */
 export async function assembleTerrainDem(
   options: AssembleTerrainDemOptions,
 ): Promise<TerrainDem | null> {
   const { lng, lat, signal, tileUrl = TERRARIUM_TILE_URL } = options;
+  if (signal?.aborted) return null;
+  const customProvider = options.terrainSource;
+  const provider =
+    customProvider ??
+    createTileTerrainProvider({
+      tileUrl,
+      encoding: "terrarium",
+      tileSize: TERRARIUM_TILE_SIZE,
+      maxZoom: TERRARIUM_MAX_ZOOM,
+      missingTileValue: "zero",
+      identifier: "terrarium",
+    });
+  const tileSize = provider.tileSize ?? TERRARIUM_TILE_SIZE;
+  const maxZoom = provider.maxZoom ?? TERRARIUM_MAX_ZOOM;
+  const missingTileValue = customProvider ? (customProvider.missingTileValue ?? "nan") : "zero";
   const radiusMeters = Math.min(
     MAX_VIEWSHED_RADIUS_METERS,
     Math.max(MIN_VIEWSHED_RADIUS_METERS, options.radiusMeters),
   );
-  const zoom = zoomForRadius(radiusMeters, lat);
+  const zoom = zoomForRadius(radiusMeters, lat, maxZoom, tileSize);
 
   const dLat = metersToLatDegrees(radiusMeters);
   const dLon = metersToLonDegrees(radiusMeters, lat);
@@ -410,41 +463,60 @@ export async function assembleTerrainDem(
   const tilesWide = bottomRight.x - topLeft.x + 1;
   const tilesTall = bottomRight.y - topLeft.y + 1;
   if (tilesWide <= 0 || tilesTall <= 0) return null;
+  const requested = tilesWide * tilesTall;
 
-  const mosaicWidth = tilesWide * TERRARIUM_TILE_SIZE;
-  const mosaicHeight = tilesTall * TERRARIUM_TILE_SIZE;
+  const mosaicWidth = tilesWide * tileSize;
+  const mosaicHeight = tilesTall * tileSize;
   const mosaic = new Float32Array(mosaicWidth * mosaicHeight);
+  if (missingTileValue === "nan") {
+    mosaic.fill(Number.NaN);
+  }
 
   const requests: Promise<void>[] = [];
-  let loaded = 0;
+  // Preserve the existing all-missing behaviour independently from the
+  // stricter finite-data count exposed in metadata.
+  let decodedTiles = 0;
+  let loadedWithFiniteElevation = 0;
   for (let ty = 0; ty < tilesTall; ty += 1) {
     for (let tx = 0; tx < tilesWide; tx += 1) {
-      const url = tileUrl
-        .replace("{z}", String(zoom))
-        .replace("{x}", String(topLeft.x + tx))
-        .replace("{y}", String(topLeft.y + ty));
+      const tileX = topLeft.x + tx;
+      const tileY = topLeft.y + ty;
       requests.push(
-        decodeTile(url, signal).then((tile) => {
+        (customProvider
+          ? customProvider.fetchTile(zoom, tileX, tileY, signal).catch((error: unknown) => {
+              if (error instanceof TerrainSourceError) throw error;
+              return null;
+            })
+          : decodeTile(
+              tileUrl
+                .replace("{z}", String(zoom))
+                .replace("{x}", String(tileX))
+                .replace("{y}", String(tileY)),
+              signal,
+            )
+        ).then((tile) => {
           if (!tile) return;
           // A tile served at a size other than the mosaic assumes would be
           // copied at the wrong stride, shearing the elevations. Skipping it
           // degrades that patch instead.
-          if (tile.width !== TERRARIUM_TILE_SIZE || tile.height !== TERRARIUM_TILE_SIZE) return;
-          loaded += 1;
-          for (let row = 0; row < TERRARIUM_TILE_SIZE; row += 1) {
-            const target =
-              (ty * TERRARIUM_TILE_SIZE + row) * mosaicWidth + tx * TERRARIUM_TILE_SIZE;
-            mosaic.set(
-              tile.values.subarray(row * TERRARIUM_TILE_SIZE, (row + 1) * TERRARIUM_TILE_SIZE),
-              target,
-            );
+          if (tile.width !== tileSize || tile.height !== tileSize) return;
+          decodedTiles += 1;
+          let hasFiniteElevation = false;
+          for (let row = 0; row < tileSize; row += 1) {
+            const target = (ty * tileSize + row) * mosaicWidth + tx * tileSize;
+            const sourceStart = row * tileSize;
+            mosaic.set(tile.values.subarray(sourceStart, sourceStart + tileSize), target);
+            for (let col = 0; col < tileSize && !hasFiniteElevation; col += 1) {
+              if (Number.isFinite(tile.values[sourceStart + col])) hasFiniteElevation = true;
+            }
           }
+          if (hasFiniteElevation) loadedWithFiniteElevation += 1;
         }),
       );
     }
   }
   await Promise.all(requests);
-  if (loaded === 0) return null;
+  if (signal?.aborted || decodedTiles === 0) return null;
 
   // Crop the tile mosaic down to the requested square.
   const [mosaicWest, mosaicNorth] = tileNorthWest(topLeft.x, topLeft.y, zoom);
@@ -469,12 +541,40 @@ export async function assembleTerrainDem(
   if (width <= 1 || height <= 1) return null;
 
   const values = new Float32Array(width * height);
+  let hasFinite = false;
   for (let row = 0; row < height; row += 1) {
     const source = (cropTop + row) * mosaicWidth + cropLeft;
-    values.set(mosaic.subarray(source, source + width), row * width);
+    const slice = mosaic.subarray(source, source + width);
+    values.set(slice, row * width);
+    if (!hasFinite) {
+      for (let col = 0; col < width; col += 1) {
+        if (Number.isFinite(slice[col])) {
+          hasFinite = true;
+          break;
+        }
+      }
+    }
   }
+  if (!hasFinite) return null;
 
-  return { width, height, values, bbox: [west, south, east, north] };
+  // Report the nominal grid spacing the analysis assumes. computeViewshed uses
+  // the same 2R / (n - 1); crop edges snap to the nearest source pixel, so true
+  // ground spacing can differ by up to about one source pixel at each edge.
+  const samplingResolutionMeters = {
+    x: (radiusMeters * 2) / (width - 1),
+    y: (radiusMeters * 2) / (height - 1),
+  };
+
+  return {
+    width,
+    height,
+    values,
+    bbox: [west, south, east, north],
+    elevationSource: { ...provider.metadata },
+    terrainZoom: zoom,
+    terrainTiles: { loaded: loadedWithFiniteElevation, requested },
+    samplingResolutionMeters,
+  };
 }
 
 // --- Off-main-thread execution ---------------------------------------------
@@ -483,11 +583,10 @@ export async function assembleTerrainDem(
  * Compute a viewshed on a Web Worker, falling back to this thread where Workers
  * are unavailable (SSR, a test runner, a locked-down webview).
  *
- * The walk is O(n³) in the grid's side length with no yield points, so running
- * it inline freezes the tab until it finishes — several seconds at the largest
- * radius preset on modest hardware. The DEM and the visibility grid are both
- * plain typed arrays, so the round trip costs one structured clone in and one
- * transfer out.
+ * The perimeter ray cast is O(n²) in the grid's side length with no yield
+ * points, so running it off the main thread keeps the UI responsive on large
+ * DEMs. The DEM and the visibility grid are both plain typed arrays, so the
+ * round trip costs one structured clone in and one transfer out.
  *
  * Mirrors `runToolOnWorker` in `wasm-convert.ts`: one job per worker,
  * terminated on the terminal message, and no timeout — how long this takes is
@@ -505,12 +604,13 @@ export function computeViewshedAsync(
   observer: ViewshedObserver,
   radiusMeters = 0,
   signal?: AbortSignal,
+  options: CurvatureOptions = {},
 ): Promise<ViewshedResult> {
   if (signal?.aborted) {
     return Promise.reject(viewshedAbortError());
   }
   if (typeof Worker === "undefined") {
-    return Promise.resolve(computeViewshed(dem, observer, radiusMeters));
+    return Promise.resolve(computeViewshed(dem, observer, radiusMeters, options));
   }
   return new Promise((resolve, reject) => {
     let worker: Worker;
@@ -525,7 +625,7 @@ export function computeViewshedAsync(
         reject(viewshedAbortError());
         return;
       }
-      resolve(computeViewshed(dem, observer, radiusMeters));
+      resolve(computeViewshed(dem, observer, radiusMeters, options));
       return;
     }
     let settled = false;
@@ -562,7 +662,7 @@ export function computeViewshedAsync(
     try {
       // The DEM is cloned rather than transferred: the caller still owns it (it
       // is reused for the result's bbox), and a neutered input would be a trap.
-      worker.postMessage({ dem, observer, radiusMeters } satisfies ViewshedWorkerRequest);
+      worker.postMessage({ dem, observer, radiusMeters, options } satisfies ViewshedWorkerRequest);
     } catch (error) {
       settle(() => reject(error instanceof Error ? error : new Error(String(error))));
     }

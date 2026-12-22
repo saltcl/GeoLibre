@@ -41,6 +41,54 @@ function demOf(
 
 const CENTRE = { lng: 0, lat: 0, heightMeters: 2 };
 
+async function withMockTerrariumTiles(
+  responseForRequest: (requestIndex: number) => { ok: boolean; size?: number },
+  run: () => Promise<void>,
+): Promise<void> {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const original = {
+    fetch: globalThis.fetch,
+    createImageBitmap: globals.createImageBitmap,
+    OffscreenCanvas: globals.OffscreenCanvas,
+  };
+  const pixels = new Uint8ClampedArray(256 * 256 * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = 128;
+    pixels[i + 3] = 255;
+  }
+  let requestIndex = 0;
+
+  try {
+    globalThis.fetch = (async () => {
+      const response = responseForRequest(requestIndex);
+      requestIndex += 1;
+      const size = response.size ?? 256;
+      return new Response(String(size), {
+        status: response.ok ? 200 : 500,
+      });
+    }) as typeof fetch;
+    globals.createImageBitmap = async (blob: Blob) => {
+      const size = Number(await blob.text());
+      return { width: size, height: size, close() {} };
+    };
+    globals.OffscreenCanvas = class {
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData: () => ({ data: pixels }),
+        };
+      }
+    };
+    await run();
+  } finally {
+    globalThis.fetch = original.fetch;
+    if (original.createImageBitmap === undefined) delete globals.createImageBitmap;
+    else globals.createImageBitmap = original.createImageBitmap;
+    if (original.OffscreenCanvas === undefined) delete globals.OffscreenCanvas;
+    else globals.OffscreenCanvas = original.OffscreenCanvas;
+  }
+}
+
 describe("decodeTerrariumElevation", () => {
   it("decodes sea level and known offsets", () => {
     // Terrarium stores elevation + 32768, so 128,0,0 is exactly 0 m.
@@ -161,6 +209,77 @@ describe("computeViewshed", () => {
 });
 
 describe("assembleTerrainDem bounds", () => {
+  it("reports the source, zoom, and effective cropped-grid resolution", async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const original = {
+      fetch: globalThis.fetch,
+      createImageBitmap: globals.createImageBitmap,
+      OffscreenCanvas: globals.OffscreenCanvas,
+    };
+    const pixels = new Uint8ClampedArray(256 * 256 * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = 128;
+      pixels[i + 3] = 255;
+    }
+    const requestedUrls: string[] = [];
+    const tileUrl = "https://terrain.example/{z}/{x}/{y}.png";
+
+    try {
+      globalThis.fetch = (async (url: string | URL | Request) => {
+        requestedUrls.push(String(url));
+        return new Response(new Uint8Array([1]), { status: 200 });
+      }) as typeof fetch;
+      globals.createImageBitmap = async () => ({
+        width: 256,
+        height: 256,
+        close() {},
+      });
+      globals.OffscreenCanvas = class {
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData: () => ({ data: pixels }),
+          };
+        }
+      };
+
+      const radiusMeters = 2_000;
+      const dem = await assembleTerrainDem({
+        lng: 0,
+        lat: 0,
+        radiusMeters,
+        tileUrl,
+      });
+
+      assert.ok(dem);
+      assert.deepEqual(dem.elevationSource, {
+        identifier: "terrarium",
+        urlTemplate: tileUrl,
+      });
+      assert.equal(dem.terrainZoom, zoomForRadius(radiusMeters, 0));
+      const terrainTiles = dem.terrainTiles;
+      assert.ok(terrainTiles);
+      assert.deepEqual(terrainTiles, {
+        loaded: requestedUrls.length,
+        requested: requestedUrls.length,
+      });
+      assert.deepEqual(dem.samplingResolutionMeters, {
+        x: (radiusMeters * 2) / (dem.width - 1),
+        y: (radiusMeters * 2) / (dem.height - 1),
+      });
+      assert.ok(dem.samplingResolutionMeters.x > 0);
+      assert.ok(dem.samplingResolutionMeters.y > 0);
+      assert.ok(requestedUrls.length > 0);
+      assert.ok(requestedUrls.every((url) => !url.includes("{") && !url.includes("}")));
+    } finally {
+      globalThis.fetch = original.fetch;
+      if (original.createImageBitmap === undefined) delete globals.createImageBitmap;
+      else globals.createImageBitmap = original.createImageBitmap;
+      if (original.OffscreenCanvas === undefined) delete globals.OffscreenCanvas;
+      else globals.OffscreenCanvas = original.OffscreenCanvas;
+    }
+  });
+
   it("rejects positions beyond the Web Mercator limit", async () => {
     // The tile grid is undefined past ~85 degrees; a request there would
     // otherwise be left to fail as 404s partway through the assembly.
@@ -185,6 +304,133 @@ describe("assembleTerrainDem bounds", () => {
       }),
       null,
     );
+  });
+
+  it("records partial default Terrarium tile coverage when some requests fail", async () => {
+    await withMockTerrariumTiles(
+      (requestIndex) => ({ ok: requestIndex !== 0 }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.ok(terrainTiles.requested > 1);
+        assert.deepEqual(terrainTiles, {
+          loaded: terrainTiles.requested - 1,
+          requested: terrainTiles.requested,
+        });
+      },
+    );
+  });
+
+  it("records complete default Terrarium tile coverage when every request succeeds", async () => {
+    await withMockTerrariumTiles(
+      () => ({ ok: true }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.ok(terrainTiles.requested > 0);
+        assert.equal(terrainTiles.loaded, terrainTiles.requested);
+      },
+    );
+  });
+
+  it("does not count a decoded tile whose dimensions do not match the mosaic", async () => {
+    await withMockTerrariumTiles(
+      (requestIndex) => ({ ok: true, size: requestIndex === 0 ? 255 : 256 }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.deepEqual(terrainTiles, {
+          loaded: terrainTiles.requested - 1,
+          requested: terrainTiles.requested,
+        });
+      },
+    );
+  });
+
+  it("records missing tiles returned as null by a custom provider", async () => {
+    let requestIndex = 0;
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const missing = requestIndex === 0;
+          requestIndex += 1;
+          return missing
+            ? null
+            : { width: 256, height: 256, values: new Float32Array(256 * 256).fill(10) };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.deepEqual(terrainTiles, {
+      loaded: terrainTiles.requested - 1,
+      requested: terrainTiles.requested,
+    });
+  });
+
+  it("does not count all-NaN full-size custom tiles but still returns the DEM", async () => {
+    let requestIndex = 0;
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const values = new Float32Array(256 * 256);
+          values.fill(requestIndex++ === 0 ? Number.NaN : 10);
+          return { width: 256, height: 256, values };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.ok(terrainTiles.requested > 1);
+    assert.deepEqual(terrainTiles, {
+      loaded: terrainTiles.requested - 1,
+      requested: terrainTiles.requested,
+    });
+  });
+
+  it("counts a custom tile containing both NaN and finite elevations", async () => {
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const values = new Float32Array(256 * 256).fill(Number.NaN);
+          values[values.length - 1] = 10;
+          return { width: 256, height: 256, values };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.equal(terrainTiles.loaded, terrainTiles.requested);
   });
 });
 
@@ -229,5 +475,122 @@ describe("viewshedToRgba", () => {
     const rgba = viewshedToRgba(result);
     assert.equal(rgba[4 * 4 + 3], 110, "visible cell carries the wash alpha");
     assert.equal(rgba[0 * 4 + 3], 0, "hidden cell stays fully transparent");
+  });
+
+  it("does not mark NaN DEM cells or NaN observer grids as visible", () => {
+    const demWithNan = demOf(5, 5, (row, col) => (row === 0 && col === 0 ? Number.NaN : 100));
+    const res = computeViewshed(demWithNan, CENTRE);
+    assert.equal(res.visible[0], 0, "NaN target cell must not be marked visible");
+
+    const demNanObserver = demOf(5, 5, (row, col) => (row === 2 && col === 2 ? Number.NaN : 100));
+    const resObs = computeViewshed(demNanObserver, CENTRE);
+    assert.equal(resObs.visibleCells, 0, "NaN observer elevation must yield 0 visible cells");
+  });
+
+  it("visits every cell of a large 257x257 grid quickly with perimeter ray casting", () => {
+    const size = 257;
+    const flat = demOf(size, size, () => 100);
+    const t0 = performance.now();
+    const flatRes = computeViewshed(flat, CENTRE, 0, { curvature: false });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(flatRes.visibleCells, size * size, "every interior cell must be visited");
+    assert.ok(elapsedMs < 1500, `expected fast O(n^2) viewshed on 257x257, took ${elapsedMs}ms`);
+
+    // Off-center observer near corner also visits all flat cells.
+    const cornerObserver = {
+      lng: flat.bbox[0] + (flat.bbox[2] - flat.bbox[0]) * 0.1,
+      lat: flat.bbox[3] - (flat.bbox[3] - flat.bbox[1]) * 0.15,
+      heightMeters: 5,
+    };
+    const cornerRes = computeViewshed(flat, cornerObserver, 0, { curvature: false });
+    assert.equal(cornerRes.visibleCells, size * size);
+
+    // Ridge blocking eastern half on a 257x257 grid.
+    const mid = 128;
+    const ridge = demOf(size, size, (col) => (col === mid + 10 ? 600 : 0));
+    const ridgeRes = computeViewshed(ridge, CENTRE, 0, { curvature: false });
+    assert.equal(ridgeRes.visible[mid * size + (mid + 10)], 1, "ridge crest is visible");
+    assert.equal(ridgeRes.visible[mid * size + (mid + 40)], 0, "ground behind ridge is hidden");
+    assert.equal(
+      ridgeRes.visible[mid * size + (mid - 40)],
+      1,
+      "ground on observer side is visible",
+    );
+  });
+
+  it("handles multi-peak and valley terrain and agrees closely with direct sightlines", () => {
+    const size = 61;
+    const mid = 30;
+    // Synthetic multi-peak / valley DEM:
+    // - Observer sits on a central hill (col=30, row=30, ~120 m)
+    // - Near intervening peak to the east-northeast (col=40, row=26, ~280 m)
+    // - Shadowed valley behind that peak (col=48, row=23, ~10 m)
+    // - Taller distant mountain beyond the valley (col=56, row=20, ~700 m)
+    // - Secondary ridge to the south-west (col=20, row=42, ~240 m) with a valley behind (col=12, row=50)
+    const gaussian = (c: number, r: number, cx: number, cy: number, amp: number, sigma: number) =>
+      amp * Math.exp(-(((c - cx) ** 2 + (r - cy) ** 2) / (2 * sigma * sigma)));
+
+    const dem = demOf(size, size, (col, row) => {
+      const base = 20 + 5 * Math.sin(col * 0.25) * Math.cos(row * 0.25);
+      return (
+        base +
+        gaussian(col, row, mid, mid, 100, 3.2) +
+        gaussian(col, row, 40, 26, 260, 2.5) +
+        gaussian(col, row, 56, 20, 680, 3.0) +
+        gaussian(col, row, 20, 42, 220, 2.8) -
+        gaussian(col, row, 48, 23, 15, 2.2) -
+        gaussian(col, row, 12, 50, 15, 2.2)
+      );
+    });
+
+    const observer = { ...CENTRE, heightMeters: 2 };
+    const result = computeViewshed(dem, observer, 0, { curvature: false });
+    const at = (col: number, row: number) => result.visible[row * size + col];
+
+    assert.equal(at(mid, mid), 1, "observer hilltop is visible");
+    assert.equal(at(40, 26), 1, "intervening ENE peak is visible");
+    assert.equal(at(48, 23), 0, "valley shadowed behind ENE peak is hidden");
+    assert.equal(at(56, 20), 1, "taller distant peak behind valley rises into view");
+    assert.equal(at(20, 42), 1, "intervening SW ridge is visible");
+    assert.equal(at(12, 50), 0, "valley shadowed behind SW ridge is hidden");
+
+    // Reference direct per-target O(n^3) sightline march on the same DEM.
+    const [west, south, east, north] = dem.bbox;
+    const cellLat = ((north - south) / (size - 1)) * 111320;
+    const cellLon =
+      ((east - west) / (size - 1)) * 111320 * Math.cos((((north + south) / 2) * Math.PI) / 180);
+    const eyeMeters = dem.values[mid * size + mid] + observer.heightMeters;
+
+    let matches = 0;
+    const total = size * size;
+    for (let r = 0; r < size; r += 1) {
+      for (let c = 0; c < size; c += 1) {
+        let directVisible = 1;
+        if (r !== mid || c !== mid) {
+          const dc = c - mid;
+          const dr = r - mid;
+          const dist = Math.hypot(dc * cellLon, dr * cellLat);
+          const steps = Math.max(Math.abs(dc), Math.abs(dr));
+          let maxSlope = -Infinity;
+          for (let s = 1; s < steps; s += 1) {
+            const t = s / steps;
+            const sc = Math.round(mid + dc * t);
+            const sr = Math.round(mid + dr * t);
+            const sd = Math.hypot((sc - mid) * cellLon, (sr - mid) * cellLat);
+            if (sd <= 0) continue;
+            const sl = (dem.values[sr * size + sc] - eyeMeters) / sd;
+            if (sl > maxSlope) maxSlope = sl;
+          }
+          const targetSlope = (dem.values[r * size + c] - eyeMeters) / dist;
+          directVisible = targetSlope > maxSlope ? 1 : 0;
+        }
+        if (at(c, r) === directVisible) matches += 1;
+      }
+    }
+    const agreement = matches / total;
+    assert.ok(
+      agreement >= 0.95,
+      `expected >= 95% cell-for-cell agreement with direct O(n^3) sightlines, got ${(agreement * 100).toFixed(2)}%`,
+    );
   });
 });

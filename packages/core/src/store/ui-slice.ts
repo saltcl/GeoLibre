@@ -121,7 +121,9 @@ export type RasterToolKind =
   | "sar-db"
   | "speckle-filter"
   | "sar-rgb"
-  | "flood-map";
+  | "flood-map"
+  | "cut-fill"
+  | "building-shadows";
 
 /** Unsaved cell text, keyed by feature id and field name. Kept only for this project session. */
 export type AttributeTableDrafts = Record<string, Record<string, string>>;
@@ -149,6 +151,8 @@ export interface UiSlice {
     networkToolOpen: NetworkToolKind | null;
     statisticsToolOpen: StatisticsToolKind | null;
     rasterToolOpen: RasterToolKind | null;
+    changeDetectionOpen: boolean;
+    embeddingAnalyticsOpen: boolean;
     segmentationOpen: boolean;
     objectDetectionOpen: boolean;
     segmentEverythingOpen: boolean;
@@ -158,6 +162,10 @@ export interface UiSlice {
     // Store layer preselected in the "Load Features into Editor" dialog when it
     // is opened from a layer's context menu, or null when opened without a target.
     loadEditorFeaturesLayerId: string | null;
+    /** Per-feature image export dialog visibility (GH #3456). */
+    perFeatureExportOpen: boolean;
+    /** Store layer preselected in the Per-Feature Image Export dialog, or null. */
+    perFeatureExportLayerId: string | null;
     pythonConsoleOpen: boolean;
     notebookOpen: boolean;
     assistantOpen: boolean;
@@ -194,6 +202,8 @@ export interface UiSlice {
     storymapComposingId: string | null;
     /** The Batch tools dialog (run one tool across many layers). */
     batchToolsOpen: boolean;
+    /** Remote OGC API process execution and job controls. */
+    ogcProcessesOpen: boolean;
     /** The Model Builder canvas panel (author a processing graph). */
     modelBuilderOpen: boolean;
     /** One-shot request for Model Builder to load a saved model. */
@@ -220,6 +230,11 @@ export interface UiSlice {
      */
     processingRerun: ProcessingRerunRequest | null;
     zoomToSelectedFeature: boolean;
+    /**
+     * Whether the map labels each side of the selected polygons with its
+     * length, on engines that can (`MapEngineCapabilities.edgeLengthLabels`).
+     */
+    showEdgeLengths: boolean;
     // Live-collaboration dialog visibility. Lifted into the store (rather than
     // local toolbar state) so the on-canvas session-status badge can reopen the
     // Collaborate dialog from outside the toolbar's component tree (#754).
@@ -233,12 +248,16 @@ export interface UiSlice {
   setNetworkToolOpen: (kind: NetworkToolKind | null) => void;
   setStatisticsToolOpen: (kind: StatisticsToolKind | null) => void;
   setRasterToolOpen: (kind: RasterToolKind | null) => void;
+  setChangeDetectionOpen: (open: boolean) => void;
+  setEmbeddingAnalyticsOpen: (open: boolean) => void;
   setSegmentationOpen: (open: boolean) => void;
   setObjectDetectionOpen: (open: boolean) => void;
   setSegmentEverythingOpen: (open: boolean) => void;
   setGeocodeOpen: (open: boolean) => void;
   setSqlWorkspaceOpen: (open: boolean) => void;
   setLoadEditorFeaturesOpen: (open: boolean, layerId?: string | null) => void;
+  /** Open/close the Per-Feature Image Export dialog, optionally preselecting a layer. */
+  setPerFeatureExportOpen: (open: boolean, layerId?: string | null) => void;
   setPythonConsoleOpen: (open: boolean) => void;
   setNotebookOpen: (open: boolean) => void;
   setAssistantOpen: (open: boolean) => void;
@@ -269,6 +288,7 @@ export interface UiSlice {
   setStorymapLayerOpacity: (changes: Record<string, number>) => void;
   setStorymapComposing: (chapterId: string | null) => void;
   setBatchToolsOpen: (open: boolean) => void;
+  setOgcProcessesOpen: (open: boolean) => void;
   setModelBuilderOpen: (open: boolean) => void;
   setModelBuilderRequestedModelId: (id: string | null) => void;
   setProcessingHistoryOpen: (open: boolean) => void;
@@ -279,6 +299,7 @@ export interface UiSlice {
   setProcessingRerun: (request: ProcessingRerunRequest | null) => void;
   setCollaborateDialogOpen: (open: boolean) => void;
   setZoomToSelectedFeature: (enabled: boolean) => void;
+  setShowEdgeLengths: (enabled: boolean) => void;
   setStyleManagerOpen: (open: boolean) => void;
 }
 
@@ -291,6 +312,8 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     networkToolOpen: null,
     statisticsToolOpen: null,
     rasterToolOpen: null,
+    changeDetectionOpen: false,
+    embeddingAnalyticsOpen: false,
     segmentationOpen: false,
     objectDetectionOpen: false,
     segmentEverythingOpen: false,
@@ -298,6 +321,8 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     sqlWorkspaceOpen: false,
     loadEditorFeaturesOpen: false,
     loadEditorFeaturesLayerId: null,
+    perFeatureExportOpen: false,
+    perFeatureExportLayerId: null,
     pythonConsoleOpen: false,
     notebookOpen: false,
     assistantOpen: false,
@@ -312,6 +337,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     storymapLayerOpacity: {},
     storymapComposingId: null,
     batchToolsOpen: false,
+    ogcProcessesOpen: false,
     modelBuilderOpen: false,
     modelBuilderRequestedModelId: null,
     styleManagerOpen: false,
@@ -322,6 +348,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     selectByLocationLayerId: null,
     processingRerun: null,
     zoomToSelectedFeature: false,
+    showEdgeLengths: false,
     collaborateDialogOpen: false,
   },
 
@@ -345,6 +372,9 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
   setNetworkToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, networkToolOpen: kind } })),
   setStatisticsToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, statisticsToolOpen: kind } })),
   setRasterToolOpen: (kind) => set((s) => ({ ui: { ...s.ui, rasterToolOpen: kind } })),
+  setChangeDetectionOpen: (open) => set((s) => ({ ui: { ...s.ui, changeDetectionOpen: open } })),
+  setEmbeddingAnalyticsOpen: (open) =>
+    set((s) => ({ ui: { ...s.ui, embeddingAnalyticsOpen: open } })),
   setSegmentationOpen: (open) => set((s) => ({ ui: { ...s.ui, segmentationOpen: open } })),
   setObjectDetectionOpen: (open) => set((s) => ({ ui: { ...s.ui, objectDetectionOpen: open } })),
   setSegmentEverythingOpen: (open) =>
@@ -357,6 +387,14 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
         ...s.ui,
         loadEditorFeaturesOpen: open,
         loadEditorFeaturesLayerId: open ? (layerId ?? null) : null,
+      },
+    })),
+  setPerFeatureExportOpen: (open, layerId) =>
+    set((s) => ({
+      ui: {
+        ...s.ui,
+        perFeatureExportOpen: open,
+        perFeatureExportLayerId: open ? (layerId ?? null) : null,
       },
     })),
   setPythonConsoleOpen: (open) => set((s) => ({ ui: { ...s.ui, pythonConsoleOpen: open } })),
@@ -459,6 +497,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
   setStorymapComposing: (chapterId) =>
     set((s) => ({ ui: { ...s.ui, storymapComposingId: chapterId } })),
   setBatchToolsOpen: (open) => set((s) => ({ ui: { ...s.ui, batchToolsOpen: open } })),
+  setOgcProcessesOpen: (open) => set((s) => ({ ui: { ...s.ui, ogcProcessesOpen: open } })),
   setModelBuilderOpen: (open) => set((s) => ({ ui: { ...s.ui, modelBuilderOpen: open } })),
   setModelBuilderRequestedModelId: (id) =>
     set((s) => ({ ui: { ...s.ui, modelBuilderRequestedModelId: id } })),
@@ -485,6 +524,7 @@ export const createUiSlice: SliceCreator<UiSlice> = (set) => ({
     set((s) => ({ ui: { ...s.ui, collaborateDialogOpen: open } })),
   setZoomToSelectedFeature: (enabled) =>
     set((s) => ({ ui: { ...s.ui, zoomToSelectedFeature: enabled } })),
+  setShowEdgeLengths: (enabled) => set((s) => ({ ui: { ...s.ui, showEdgeLengths: enabled } })),
 
   setStyleManagerOpen: (open) => set((s) => ({ ui: { ...s.ui, styleManagerOpen: open } })),
 });

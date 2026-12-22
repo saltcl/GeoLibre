@@ -1,5 +1,6 @@
 import { fileOutputTargetExtension } from "@geolibre/processing/output-format";
 import type { GeoLibreLayer } from "@geolibre/core";
+import { hasLayerVectorData, materializeLayerGeoJson } from "@geolibre/core/vector-datasets";
 import {
   normalizeVectorOutputFormat,
   type VectorOutputFormat,
@@ -8,6 +9,11 @@ import {
   type WhiteboxTool,
   type WhiteboxToolParameter,
 } from "@geolibre/processing/parameters";
+import {
+  WasmInputTooLargeError,
+  wasmByteLimitForKind,
+  type WasmBinaryInputKind,
+} from "@geolibre/processing/wasm-input-limits";
 import type { FeatureCollection } from "geojson";
 import type { TFunction } from "i18next";
 import { DOWNLOAD_GLOBAL_DEM_TOOL_ID } from "./global-dem-id";
@@ -33,7 +39,7 @@ import {
   type DistanceUnit,
 } from "./whitebox-distance-params";
 import { fieldSourceInputName } from "./whitebox-field-params";
-import { layerPath } from "./whitebox-layer-inputs";
+import { layerPath, type FetchLayerBytesOptions } from "./whitebox-layer-inputs";
 import { isMultipleDatasetParameter, parameterKind } from "./whitebox-param-kind";
 
 /**
@@ -564,7 +570,10 @@ export interface ResolveRunInputsOptions {
   /** The translated label of a parameter, for error messages. */
   parameterLabel: (param: WhiteboxToolParameter) => string;
   /** Fetches a layer's bytes in the browser, or null when not fetchable. */
-  fetchLayerBytes: (layer: GeoLibreLayer) => Promise<Uint8Array | null>;
+  fetchLayerBytes: (
+    layer: GeoLibreLayer,
+    options?: FetchLayerBytesOptions,
+  ) => Promise<Uint8Array | null>;
 }
 
 /**
@@ -633,7 +642,7 @@ export async function resolveRunInputs(options: ResolveRunInputsOptions): Promis
       }
       const kind = parameterKind(param);
       if (runLocal && kind === "vector_in") {
-        const missing = selectedLayers.find((layer) => !layer.geojson);
+        const missing = selectedLayers.find((layer) => !hasLayerVectorData(layer));
         if (missing) {
           return {
             ok: false,
@@ -646,12 +655,23 @@ export async function resolveRunInputs(options: ResolveRunInputsOptions): Promis
         layerInputs[param.name] = selectedLayers.map((layer) => ({
           name: layer.name,
           kind,
-          geojson: layer.geojson,
+          geojson: materializeLayerGeoJson(layer),
         }));
       } else if (runLocal) {
         const inputs: WhiteboxLayerInput[] = [];
+        const byteLimit = wasmByteLimitForKind(
+          kind === "raster_in" || kind === "lidar_in" ? kind : ("file_in" as WasmBinaryInputKind),
+        );
         for (const layer of selectedLayers) {
-          const bytes = await fetchLayerBytes(layer);
+          let bytes: Uint8Array | null;
+          try {
+            bytes = await fetchLayerBytes(layer, { maxBytes: byteLimit, inputName: param.name });
+          } catch (error) {
+            if (error instanceof WasmInputTooLargeError) {
+              return { ok: false, error: error.message };
+            }
+            throw error;
+          }
           if (!bytes) {
             return {
               ok: false,
@@ -664,11 +684,14 @@ export async function resolveRunInputs(options: ResolveRunInputsOptions): Promis
           inputs.push({ name: layer.name, kind, bytes });
         }
         layerInputs[param.name] = inputs;
-      } else if (kind === "vector_in" && selectedLayers.every((layer) => layer.geojson)) {
+      } else if (
+        kind === "vector_in" &&
+        selectedLayers.every((layer) => hasLayerVectorData(layer))
+      ) {
         layerInputs[param.name] = selectedLayers.map((layer) => ({
           name: layer.name,
           kind,
-          geojson: layer.geojson,
+          geojson: materializeLayerGeoJson(layer),
         }));
       } else {
         // Whitebox list arguments use comma-delimited paths. The browser
@@ -691,17 +714,28 @@ export async function resolveRunInputs(options: ResolveRunInputsOptions): Promis
       const layer = layers.find((item) => item.id === layerId);
       if (!layer) continue;
       const kind = parameterKind(param);
-      if (layer.geojson && kind === "vector_in") {
+      if (hasLayerVectorData(layer) && kind === "vector_in") {
         layerInputs[param.name] = {
           name: layer.name,
           kind,
-          geojson: layer.geojson,
+          geojson: materializeLayerGeoJson(layer),
         };
       } else if (runLocal && (kind === "raster_in" || kind === "lidar_in")) {
         // WASM runs in-browser: pass the layer's actual bytes, not a path. When
         // they are not fetchable (e.g. a desktop file path), fall back to the
         // path, which the WASM runner reports clearly if it cannot fetch it.
-        const bytes = await fetchLayerBytes(layer);
+        let bytes: Uint8Array | null;
+        try {
+          bytes = await fetchLayerBytes(layer, {
+            maxBytes: wasmByteLimitForKind(kind),
+            inputName: param.name,
+          });
+        } catch (error) {
+          if (error instanceof WasmInputTooLargeError) {
+            return { ok: false, error: error.message };
+          }
+          throw error;
+        }
         if (bytes) {
           layerInputs[param.name] = { name: layer.name, kind, bytes };
         } else {

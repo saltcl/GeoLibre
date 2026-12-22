@@ -5,9 +5,9 @@ import {
   geocoderMinIntervalMs,
   geocoderNeedsApiKey,
   getGeocodingProvider,
-  nextDelayMs,
   resolveGeocoderConfig,
   rowCap,
+  runGeocodeBatch,
   unmatchedGeocodeFeature,
   useAppStore,
 } from "@geolibre/core";
@@ -16,6 +16,8 @@ import type { Feature, FeatureCollection, Point } from "geojson";
 import { Columns3, FileUp, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { CrsField } from "../../../crs/CrsField";
+import { confirmCrsTransformPlacement } from "../../../../hooks/useCrsTransformWarning";
 import { isGeographicCrs } from "../../../../lib/crs-utils";
 import {
   detectCoordinateFields,
@@ -30,6 +32,7 @@ import {
   readExcelWorksheets,
 } from "../../../../lib/excel-workbook";
 import { readCappedBytes } from "../../../../lib/data-url";
+import { notify } from "../../../../lib/notify";
 import { openLocalDataFileWithFallback } from "../../../../lib/tauri-io";
 import {
   COMMON_CRS_PRESETS,
@@ -47,30 +50,6 @@ import {
 } from "../helpers";
 import { AddDataSourceForm, SampleDataSelect, useAddDataSource } from "../shared";
 import type { DelimitedTextDelimiter, DelimitedTextImportMode, DelimitedTextMode } from "../types";
-
-/** A cancellable delay that rejects with an AbortError when the signal fires. */
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (ms <= 0) {
-      resolve();
-      return;
-    }
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort);
-  });
-}
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
@@ -357,9 +336,9 @@ export function DelimitedTextSource() {
       throw new Error(t("addData.delimitedText.errorNoAddressesFound"));
     }
     const skippedEmpty = rows.length - requests.length;
-    const cap = rowCap(config.forwardEndpoint);
+    const cap = provider.forward ? rowCap(config.forwardEndpoint) : Number.POSITIVE_INFINITY;
     const toProcess = Number.isFinite(cap) ? requests.slice(0, cap) : requests;
-    const interval = geocoderMinIntervalMs(config.forwardEndpoint);
+    const interval = provider.forward ? geocoderMinIntervalMs(config.forwardEndpoint) : 0;
 
     const controller = new AbortController();
     geocodeAbortRef.current = controller;
@@ -380,46 +359,68 @@ export function DelimitedTextSource() {
     const features: Feature<Point | null>[] = [];
     const matchedFeatures: Feature<Point>[] = [];
     const unmatchedFeatures: Feature<null>[] = [];
-    let lastStartedAt: number | null = null;
+    const keepUnmatched = (row: Record<string, string>) => {
+      const unmatched = unmatchedGeocodeFeature(row, config.providerId);
+      unmatchedFeatures.push(unmatched);
+      features.push(unmatched);
+    };
     let cancelled = false;
+    // Set when the geocoder kept refusing requests and the rows after that
+    // went in without being sent.
+    let stopped: { status: number | undefined; notSent: number } | null = null;
 
     try {
-      for (let i = 0; i < toProcess.length; i += 1) {
-        const request = toProcess[i];
-        const wait = nextDelayMs(lastStartedAt, performance.now(), interval);
-        if (wait > 0) await sleep(wait, signal);
-        lastStartedAt = performance.now();
+      // Paced, retried while the geocoder refuses requests for now, and stopped
+      // once it keeps refusing them; a cancel rejects with an AbortError.
+      const stop = await runGeocodeBatch(
+        toProcess,
+        (request) => geocodeForward(request.address, { signal, config, limit: 1 }),
+        {
+          signal,
+          intervalMs: interval,
+          onRequest: (request, index) =>
+            appendGeocodeLog(
+              t("geocode.progress", {
+                current: index + 1,
+                total: toProcess.length,
+                address: request.address,
+              }),
+            ),
+          onRetry: ({ delayMs, error }) =>
+            appendGeocodeLog(
+              t("geocode.retrying", {
+                status: error.code,
+                count: Math.max(1, Math.ceil(delayMs / 1000)),
+              }),
+            ),
+          onResult: (request, results) => {
+            const match = results[0];
+            const feature = match
+              ? geocodeMatchToFeature(match, request.row, { providerId: config.providerId })
+              : null;
+            if (feature) {
+              matchedFeatures.push(feature);
+              features.push(feature);
+            } else {
+              keepUnmatched(request.row);
+            }
+          },
+          // A failed row is logged and kept unmatched, and the remaining rows
+          // still run.
+          onError: (request, requestError) => {
+            appendGeocodeLog(t("geocode.error", { message: (requestError as Error).message }));
+            keepUnmatched(request.row);
+          },
+        },
+      );
+      if (stop) {
         appendGeocodeLog(
-          t("geocode.progress", {
-            current: i + 1,
-            total: toProcess.length,
-            address: request.address,
-          }),
+          t("geocode.stoppedRefused", { status: stop.error.code, count: stop.notSent.length }),
         );
-        try {
-          const results = await geocodeForward(request.address, { signal, config, limit: 1 });
-          const match = results[0];
-          const feature = match
-            ? geocodeMatchToFeature(match, request.row, { providerId: config.providerId })
-            : null;
-          if (feature) {
-            matchedFeatures.push(feature);
-            features.push(feature);
-          } else {
-            const unmatched = unmatchedGeocodeFeature(request.row, config.providerId);
-            unmatchedFeatures.push(unmatched);
-            features.push(unmatched);
-          }
-        } catch (requestError) {
-          // A cancel propagates to stop the whole batch; any other per-request
-          // failure (e.g. an HTTP 429) is logged and the row is kept unmatched
-          // so the remaining rows still run.
-          if (isAbortError(requestError)) throw requestError;
-          appendGeocodeLog(t("geocode.error", { message: (requestError as Error).message }));
-          const unmatched = unmatchedGeocodeFeature(request.row, config.providerId);
-          unmatchedFeatures.push(unmatched);
-          features.push(unmatched);
-        }
+        // Keep the rows not sent as unmatched, as a refused row is, so the
+        // layer still holds every row that was queued for geocoding.
+        for (const rest of stop.notSent) keepUnmatched(rest.row);
+        stopped = { status: stop.error.code, notSent: stop.notSent.length };
       }
     } catch (error) {
       if (isAbortError(error)) cancelled = true;
@@ -453,6 +454,10 @@ export function DelimitedTextSource() {
             fields,
             geocodeCancelled: cancelled,
             geocodeMatched: matchedFeatures.length,
+            // Rows never sent because the service kept refusing requests, so
+            // an early stop can be told from a complete run. They are counted
+            // in geocodeUnmatched too.
+            geocodeNotSent: stopped?.notSent ?? 0,
             geocodeProvider: config.providerId,
             geocodeSkippedEmpty: skippedEmpty,
             geocodeUnmatched: unmatchedFeatures.length,
@@ -487,9 +492,21 @@ export function DelimitedTextSource() {
     // this fully-matched layer. Applied after addAndClose so it lands on the
     // layer it just selected, not whatever was selected before this run.
     useAppStore.getState().setAttributeFilter(unmatchedFeatures.length > 0 ? "unmatched" : "");
+
+    // The dialog has closed, taking the log with it, so say why rows have no
+    // location.
+    if (stopped) {
+      notify.warning(t("addData.delimitedText.geocodeStoppedTitle", { name }), {
+        description: t("addData.delimitedText.geocodeStopped", {
+          status: stopped.status,
+          count: stopped.notSent,
+        }),
+      });
+    }
   };
 
   const handleSubmit = source.runSubmit(async () => {
+    const startProjectGen = useAppStore.getState().projectGeneration;
     const name = source.layerName.trim() || defaultName;
     let read: Awaited<ReturnType<typeof readDelimitedTextSource>>;
     try {
@@ -499,6 +516,7 @@ export function DelimitedTextSource() {
       if (error instanceof DOMException && error.name === "AbortError") return;
       throw error;
     }
+    if (useAppStore.getState().projectGeneration !== startProjectGen) return;
     const { sourcePath, text, workbook } = read;
     const delimiter = workbook
       ? ","
@@ -520,12 +538,25 @@ export function DelimitedTextSource() {
     // A projected source CRS leaves the parsed coordinates in their native units
     // (e.g. UTM metres), so reproject them to WGS84 before the map renders them.
     // Attribute tables (null geometry) have nothing to reproject.
-    const geojson =
-      result.isTable || isGeographicCrs(sourceCrs)
-        ? result.data
-        : await (
-            await import("../../../../lib/duckdb-vector-loader")
-          ).reprojectFeatureCollectionToWgs84(result.data, sourceCrs);
+    const needsReprojection = !result.isTable && !isGeographicCrs(sourceCrs);
+    let crsTransformRecord = null;
+    if (needsReprojection) {
+      if (useAppStore.getState().projectGeneration !== startProjectGen) return;
+      const crsCheck = await confirmCrsTransformPlacement(sourceCrs, {
+        layerName: name,
+        // Delimited text reprojection runs through DuckDB Spatial (GDAL/PROJ),
+        // which can handle some CRS codes not bundled in the browser proj4 evaluator.
+        allowContinueOnUnavailable: true,
+      });
+      if (!crsCheck.proceed || useAppStore.getState().projectGeneration !== startProjectGen) return;
+      crsTransformRecord = crsCheck.record;
+    }
+    const geojson = needsReprojection
+      ? await (
+          await import("../../../../lib/duckdb-vector-loader")
+        ).reprojectFeatureCollectionToWgs84(result.data, sourceCrs)
+      : result.data;
+    if (useAppStore.getState().projectGeneration !== startProjectGen) return;
     source.addAndClose(
       {
         ...createBaseLayer(
@@ -546,6 +577,7 @@ export function DelimitedTextSource() {
             // A non-spatial attribute table has no geometry, so a source CRS is
             // meaningless there; only record it for point layers.
             sourceCrs: result.isTable ? null : sourceCrs || null,
+            ...(crsTransformRecord ? { crsTransform: crsTransformRecord } : {}),
             sourceKind: "delimited-text",
             totalRows: result.totalRows,
           },
@@ -789,11 +821,14 @@ export function DelimitedTextSource() {
 
             <div className="space-y-1.5">
               <Label htmlFor="delimited-text-crs">{t("addData.delimitedText.crs")}</Label>
-              <Input
+              <CrsField
                 id="delimited-text-crs"
+                title={t("crsExplorer.title.sourceCrs")}
+                // EPSG only: this field documents EPSG codes, and ESRI ids are not verified through the in-browser reprojection.
+                constraint={{ authorities: ["EPSG"] }}
                 placeholder={t("addData.delimitedText.crsPlaceholder")}
                 value={delimitedTextCrs}
-                onChange={(event) => setDelimitedTextCrs(event.target.value)}
+                onChange={setDelimitedTextCrs}
               />
               <Select
                 aria-label={t("addData.delimitedText.crsPresetLabel")}

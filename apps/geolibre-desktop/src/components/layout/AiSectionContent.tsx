@@ -10,6 +10,7 @@ import {
   type AssistantProviderId,
 } from "../../lib/assistant/provider";
 import {
+  MCP_DOCS_URL,
   PROVIDER_DOCS_URL,
   PROVIDER_FIELDS,
   type ProviderField,
@@ -21,6 +22,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Info,
   Plus,
   RefreshCw,
   Star,
@@ -38,11 +40,15 @@ import {
   withOllamaOriginHint,
 } from "../../lib/assistant/ollama";
 import { classifyFetchFailure } from "../../lib/fetch-error";
-import { credentialStorageLocation } from "../../lib/credential-store";
+import {
+  SESSION_CREDENTIALS_CLEARED_EVENT,
+  useCredentialStorageLocation,
+} from "../../lib/credential-store";
 import { bedrockAuthFromConfig, hasModelPicker } from "../../lib/assistant/model-discovery";
 import { ProviderModelPicker } from "../ProviderModelPicker";
 import { ChatGptAccount } from "../ChatGptAccount";
 import { isChatGptSignInAvailable } from "../../lib/assistant/chatgpt";
+import { isDesktopRuntime } from "../../lib/is-mobile";
 import { effectiveDefaultProfileId } from "../../lib/assistant/profiles";
 
 /**
@@ -73,6 +79,45 @@ interface AiSectionContentProps {
   getProviderField: (field: ProviderField) => string;
   setProviderField: (field: ProviderField, value: string) => void;
   osFieldEnvName: (field: ProviderField) => string | null;
+  onOpenStartupSettings?: () => void;
+}
+
+/**
+ * Note shown on Anthropic profiles explaining why a Claude Pro/Max plan cannot
+ * sign in directly and pointing subscribers to GeoLibre's Live MCP workflow.
+ */
+function AnthropicPlanNote({ onOpenStartupSettings }: { onOpenStartupSettings?: () => void }) {
+  const { t } = useTranslation();
+  const desktop = isDesktopRuntime();
+  return (
+    <div className="flex items-start gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 p-3 text-xs text-sky-700 dark:text-sky-300">
+      <Info className="mt-0.5 h-4 w-4 shrink-0" />
+      <div className="space-y-1.5">
+        <p className="font-medium text-foreground">{t("settings.ai.anthropic.planTitle")}</p>
+        <p>{t(desktop ? "settings.ai.anthropic.planDesktop" : "settings.ai.anthropic.planWeb")}</p>
+        <div className="flex flex-wrap items-center gap-3 pt-0.5">
+          {desktop && onOpenStartupSettings ? (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 font-medium text-primary underline"
+              onClick={onOpenStartupSettings}
+            >
+              {t("settings.ai.anthropic.openStartupSettings")}
+            </button>
+          ) : null}
+          <a
+            className="inline-flex items-center gap-1 text-primary underline"
+            href={MCP_DOCS_URL}
+            target="_blank"
+            rel="noreferrer noopener"
+          >
+            <ExternalLink className="h-3 w-3" />
+            {t("settings.ai.anthropic.mcpDocs")}
+          </a>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -233,7 +278,9 @@ function OllamaModelField({
         />
         <datalist id={listId}>
           {suggestions.map((id) => (
-            <option key={id} value={id} />
+            <option key={id} value={id}>
+              {id}
+            </option>
           ))}
         </datalist>
         <Button
@@ -275,8 +322,10 @@ export function AiSectionContent({
   getProviderField,
   setProviderField,
   osFieldEnvName,
+  onOpenStartupSettings,
 }: AiSectionContentProps) {
   const { t } = useTranslation();
+  const credentialLocation = useCredentialStorageLocation();
 
   // ── New profile form state (includes credential fields) ──
   const [newProfileName, setNewProfileName] = useState("");
@@ -285,6 +334,20 @@ export function AiSectionContent({
   /** Draft field values keyed by env var name for the new profile. */
   const [newProfileFieldValues, setNewProfileFieldValues] = useState<Record<string, string>>({});
   const ollamaDiscovery = useOllamaModels();
+
+  // Clear child-owned new-profile credential drafts when session-only
+  // credentials expire on `pagehide` so a bfcache restore cannot commit them.
+  useEffect(() => {
+    const handleSessionCleared = () => {
+      setNewProfileFieldValues({});
+      setNewProfileName("");
+      setEditingProfileId(null);
+      setIsCreatingProfile(false);
+    };
+    window.addEventListener(SESSION_CREDENTIALS_CLEARED_EVENT, handleSessionCleared);
+    return () =>
+      window.removeEventListener(SESSION_CREDENTIALS_CLEARED_EVENT, handleSessionCleared);
+  }, [setEditingProfileId, setIsCreatingProfile]);
 
   /** Update a single credential field value in the new-profile draft. */
   const updateNewFieldValue = (envKey: string, value: string) => {
@@ -411,6 +474,7 @@ export function AiSectionContent({
           getProviderField={getProviderField}
           setProviderField={setProviderField}
           osFieldEnvName={osFieldEnvName}
+          onOpenStartupSettings={onOpenStartupSettings}
         />
       ) : isCreatingProfile ? (
         // ── New profile form (includes credential fields) ──
@@ -434,8 +498,11 @@ export function AiSectionContent({
 
           {/* Provider selector */}
           <div className="space-y-1.5">
-            <Label className="text-xs">{t("settings.ai.providerLabel")}</Label>
+            <Label className="text-xs" htmlFor="new-profile-provider">
+              {t("settings.ai.providerLabel")}
+            </Label>
             <Select
+              id="new-profile-provider"
               value={newProfileProvider}
               onChange={(e) => {
                 const provider = e.target.value as AssistantProviderId;
@@ -524,9 +591,11 @@ export function AiSectionContent({
               <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
               <span>
                 {t(
-                  credentialStorageLocation() === "keychain"
+                  credentialLocation === "keychain"
                     ? "settings.ai.secretsNoteKeychain"
-                    : "settings.ai.secretsNote",
+                    : credentialLocation === "session"
+                      ? "settings.ai.secretsNoteSession"
+                      : "settings.ai.secretsNote",
                 )}
               </span>
             </div>
@@ -579,6 +648,10 @@ export function AiSectionContent({
                 })}
               </a>
             </div>
+          ) : null}
+
+          {newProfileProvider === "anthropic" ? (
+            <AnthropicPlanNote onOpenStartupSettings={onOpenStartupSettings} />
           ) : null}
 
           <div>
@@ -698,6 +771,7 @@ interface ProfileEditorProps {
   getProviderField: (field: ProviderField) => string;
   setProviderField: (field: ProviderField, value: string) => void;
   osFieldEnvName: (field: ProviderField) => string | null;
+  onOpenStartupSettings?: () => void;
 }
 
 function ProfileEditor({
@@ -712,8 +786,10 @@ function ProfileEditor({
   getProviderField,
   setProviderField,
   osFieldEnvName,
+  onOpenStartupSettings,
 }: ProfileEditorProps) {
   const { t } = useTranslation();
+  const credentialLocation = useCredentialStorageLocation();
   const ollamaDiscovery = useOllamaModels();
 
   const updateName = (name: string) => {
@@ -813,8 +889,11 @@ function ProfileEditor({
 
       {/* Provider selector */}
       <div className="space-y-1.5">
-        <Label className="text-xs">{t("settings.ai.providerLabel")}</Label>
+        <Label className="text-xs" htmlFor="settings-ai-profile-provider">
+          {t("settings.ai.providerLabel")}
+        </Label>
         <Select
+          id="settings-ai-profile-provider"
           value={profile.provider}
           onChange={(e) => updateProvider(e.target.value as AssistantProviderId)}
         >
@@ -879,9 +958,11 @@ function ProfileEditor({
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
             {t(
-              credentialStorageLocation() === "keychain"
+              credentialLocation === "keychain"
                 ? "settings.ai.secretsNoteKeychain"
-                : "settings.ai.secretsNote",
+                : credentialLocation === "session"
+                  ? "settings.ai.secretsNoteSession"
+                  : "settings.ai.secretsNote",
             )}
           </span>
         </div>
@@ -968,6 +1049,10 @@ function ProfileEditor({
           <ExternalLink className="h-3 w-3" />
           {t("settings.ai.getCredentials", { provider: PROVIDER_LABELS[profile.provider] })}
         </a>
+      ) : null}
+
+      {profile.provider === "anthropic" ? (
+        <AnthropicPlanNote onOpenStartupSettings={onOpenStartupSettings} />
       ) : null}
 
       {/* Footer — save and delete */}

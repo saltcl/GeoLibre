@@ -84,7 +84,9 @@ export {
   encodeTerrariumDem,
   CogDemError,
   type CogDemErrorCode,
+  type CogDemSourceRegistration,
 } from "./cog-dem-source";
+export { fetchWmtsTileBytes } from "./wmts-tile-protocol";
 export {
   registerPMTilesArchive,
   registerPMTilesSource,
@@ -183,3 +185,10 @@ export { createIdentifyPopupElement, type IdentifyPopupOptions } from "./feature
 export { createBlankMapStyle, resolveMapStyle } from "./basemap-style";
 export { classifyLayer, layerKindSupport } from "./layer-kind";
 export { MAPLIBRE_SUPPORTED_LAYER_KINDS } from "./maplibre-layer-kinds";
+export {
+  StreamingLayerController,
+  type StreamingConnectionStatus,
+  type StreamingLayerControllerCallbacks,
+  type StreamingSubscriptionHandle,
+  type StreamingTransportAdapters,
+} from "./streaming-controller";

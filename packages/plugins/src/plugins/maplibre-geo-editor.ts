@@ -11,12 +11,24 @@ import {
   normalizeGeoEditorSettings,
   geoEditorSnapTolerancePx,
   isGeoEditorFieldName,
+  circleRadiusValue,
   currentEditorIdentity,
   editorTrackingFieldNames,
   lineWidthValue,
   registerMapClickClaim,
+  scaleByOpacity,
+  simpleStyleNumberValue,
+  strokeBlurValue,
+  strokeDashValue,
+  strokeOpacityPaintValue,
   styleValue,
   useAppStore,
+  vectorCircleColorValue,
+  vectorFillColorValue,
+  vectorFillOpacityValue,
+  vectorLineColorValue,
+  vectorOutlineColorValue,
+  vectorStrokeWidthValue,
   type GeoLibreLayer,
 } from "@geolibre/core";
 import type { Geoman } from "@geoman-io/maplibre-geoman-free";
@@ -64,7 +76,7 @@ import {
   captureViewImportBaseline,
   tagViewFeaturesForImport,
 } from "./geo-editor-view-import";
-import { getStyleMap } from "./style-map";
+import { getControlMap, isCesiumHost } from "./style-map";
 import type { GeoLibreAppAPI, GeoLibreMapControlPosition, GeoLibrePlugin } from "../types";
 import { GEO_EDITOR_PLUGIN_ID } from "../plugin-ids";
 
@@ -120,6 +132,47 @@ export function setGeoEditorLabels(next: Partial<GeoEditorLabels>): void {
 
 let geoEditorPosition: GeoLibreMapControlPosition = "top-left";
 
+/**
+ * The editor's tool keys claim the keydown (preventDefault on `document`), so
+ * a default that matches an app bare-letter shortcut would swallow it while
+ * the toolbar is open. Plain N, R and U reset the view (toolbar-commands.ts),
+ * so Rectangle and Union, which default to R and U, move to Shift.
+ */
+const GEO_EDITOR_TOOL_SHORTCUTS = { rectangle: "shift+r", union: "shift+u" } as const;
+
+/**
+ * Find GeoLibre's tool-shortcut overrides that a shortcut change undid.
+ *
+ * The help panel's "Reset defaults" reloads the upstream defaults without the
+ * `toolShortcuts` option, which puts Rectangle and Union back on plain R and
+ * U. Any other rebinding the user picks is left alone, and an override is not
+ * reapplied while another tool holds its key, since upstream would unbind that
+ * tool to make room.
+ *
+ * Args:
+ *   shortcuts: The editor's current bindings, keyed by tool mode, as
+ *     `onShortcutsChange` reports them (upstream normalizes them to lowercase;
+ *     compared case-insensitively anyway).
+ *
+ * Returns:
+ *   The overrides to reapply, or null when none was undone.
+ */
+export function geoEditorShortcutsToRestore(
+  shortcuts: Partial<Record<string, string>>,
+): Partial<Record<keyof typeof GEO_EDITOR_TOOL_SHORTCUTS, string>> | null {
+  const restore: Partial<Record<keyof typeof GEO_EDITOR_TOOL_SHORTCUTS, string>> = {};
+  for (const [mode, override] of Object.entries(GEO_EDITOR_TOOL_SHORTCUTS) as Array<
+    [keyof typeof GEO_EDITOR_TOOL_SHORTCUTS, string]
+  >) {
+    if (shortcuts[mode]?.toLowerCase() !== override.replace(/^shift\+/, "")) continue;
+    const taken = Object.entries(shortcuts).some(
+      ([other, key]) => other !== mode && key?.toLowerCase() === override,
+    );
+    if (!taken) restore[mode] = override;
+  }
+  return Object.keys(restore).length ? restore : null;
+}
+
 const GEO_EDITOR_OPTIONS = {
   collapsed: false,
   toolbarOrientation: "vertical",
@@ -147,6 +200,7 @@ const GEO_EDITOR_OPTIONS = {
     "union",
     "difference",
     "simplify",
+    "delete_ring",
     "lasso",
   ],
   fileModes: ["open", "save"],
@@ -157,6 +211,7 @@ const GEO_EDITOR_OPTIONS = {
   attributePanelSideOffset: 54,
   // Avoid zoom/fit on Sketches restore — it retriggers style churn and races with draw.
   fitBoundsOnLoad: false,
+  toolShortcuts: { ...GEO_EDITOR_TOOL_SHORTCUTS },
 } satisfies Omit<
   GeoEditorOptions,
   | "position"
@@ -170,6 +225,7 @@ const GEO_EDITOR_OPTIONS = {
   | "onHistoryChange"
   | "onModeChange"
   | "onSelectionChange"
+  | "onShortcutsChange"
 >;
 
 /**
@@ -180,6 +236,7 @@ interface GeoEditorModules {
   geoman: typeof import("@geoman-io/maplibre-geoman-free");
   editor: typeof import("maplibre-gl-geo-editor");
   mapbox: typeof import("./geo-editor-mapbox");
+  cesium: typeof import("./geo-editor-cesium");
 }
 
 let geoEditorModules: GeoEditorModules | null = null;
@@ -200,11 +257,13 @@ function loadGeoEditorModules(): Promise<GeoEditorModules> {
     import("@geoman-io/maplibre-geoman-free"),
     import("maplibre-gl-geo-editor"),
     import("./geo-editor-mapbox"),
-  ]).then(([geoman, editor, mapbox]) => {
+    import("./geo-editor-cesium"),
+  ]).then(([geoman, editor, mapbox, cesium]) => {
     // When the stale-chunk handler cancels Vite's preload error, the import
     // resolves to undefined instead of rejecting; treat that as a failure.
-    if (!geoman || !editor || !mapbox) throw new Error("The Geo Editor packages failed to load");
-    geoEditorModules = { geoman, editor, mapbox };
+    if (!geoman || !editor || !mapbox || !cesium)
+      throw new Error("The Geo Editor packages failed to load");
+    geoEditorModules = { geoman, editor, mapbox, cesium };
     return geoEditorModules;
   });
   geoEditorModulesPromise = promise;
@@ -223,6 +282,8 @@ let pushingSketchesToStore = false;
 let appApi: GeoLibreAppAPI | null = null;
 /** Map-only hide of Sketches while GeoEditor interacts; does not touch store.visible. */
 let sketchesMapLayerSuppressed = false;
+/** Store layer id currently suppressed on the Cesium globe, so teardown always restores it. */
+let suppressedCesiumLayerId: string | null = null;
 /** Union store + editor on the next sync so a partial getAll cannot drop prior sketches. */
 let unionSketchesWithStoreOnNextSync = false;
 /** Pending one-shot `styledata` listener, so repeated draw events don't pile up listeners. */
@@ -367,7 +428,7 @@ function activateGeoEditor(app: GeoLibreAppAPI): false | undefined {
   appApi = app;
 
   if (!geoEditorControl) {
-    const { geoman, editor, mapbox } = geoEditorModules!;
+    const { geoman, editor, mapbox, cesium } = geoEditorModules!;
     const mapboxMap = app.getMapboxMap?.() ?? null;
     const mapboxGl = mapboxMap ? (app.getMapboxGl?.() ?? null) : null;
     // A Mapbox map without the mapbox-gl namespace cannot host Geoman: its
@@ -378,11 +439,17 @@ function activateGeoEditor(app: GeoLibreAppAPI): false | undefined {
       appApi = null;
       return false;
     }
-    geoEditorControl = new editor.GeoEditor(getGeoEditorOptions(mapboxGl));
-    const map = getStyleMap(app);
+    const map = getControlMap(app);
+    const isCesium = isCesiumHost(app);
+    const createPopup = mapboxGl
+      ? mapbox.mapboxGeoEditorPopupFactory(mapboxGl)
+      : isCesium && map
+        ? cesium.cesiumGeoEditorPopupFactory(map)
+        : undefined;
+    geoEditorControl = new editor.GeoEditor(getGeoEditorOptions(mapboxGl, createPopup));
     if (map) {
       geomanInstance = new geoman.Geoman(map, {
-        layerStyles: geomanLayerStylesForMap(map, mapboxGl !== null),
+        layerStyles: geomanLayerStylesForMap(map, mapboxGl !== null, isCesium),
         settings: {
           useControlsUi: false,
           snapDistance: geoEditorSnapTolerancePx(useAppStore.getState().preferences.map.geoEditor),
@@ -392,6 +459,8 @@ function activateGeoEditor(app: GeoLibreAppAPI): false | undefined {
       // through the adapter member this swaps.
       if (mapboxGl && mapboxMap) {
         mapbox.adaptGeomanToMapbox(geomanInstance, mapboxGl, mapboxMap);
+      } else if (isCesium) {
+        cesium.adaptGeomanToCesium(geomanInstance, () => app.getCesiumScene?.() ?? null, map);
       }
       geoEditorControl.setGeoman(geomanInstance);
       installGeomanActionPatches(geomanInstance);
@@ -435,7 +504,12 @@ function geoEditorFieldTypes(collection?: FeatureCollection): Map<string, Set<st
 }
 
 function geoEditorAttributeSchema(extraFeature?: Feature): AttributeSchema {
-  const schema: AttributeSchema = { common: [], polygon: [], line: [], point: [] };
+  const schema: AttributeSchema = {
+    common: [],
+    polygon: [],
+    line: [],
+    point: [],
+  };
   const settings = normalizeGeoEditorSettings(useAppStore.getState().preferences.map.geoEditor);
   const layers = useAppStore.getState().layers;
   const layer = editTargetLayerId
@@ -516,7 +590,13 @@ function geoEditorAttributeSchema(extraFeature?: Feature): AttributeSchema {
   return schema;
 }
 
-export function getGeoEditorOptions(mapboxGl: MapboxGl | null): GeoEditorOptions {
+export function getGeoEditorOptions(
+  mapboxGl: MapboxGl | null,
+  createPopupOverride?: GeoEditorOptions["createPopup"],
+): GeoEditorOptions {
+  const createPopup =
+    createPopupOverride ??
+    (mapboxGl ? geoEditorModules!.mapbox.mapboxGeoEditorPopupFactory(mapboxGl) : undefined);
   return {
     ...GEO_EDITOR_OPTIONS,
     // An empty list is safe upstream: the control merges options over its
@@ -525,9 +605,7 @@ export function getGeoEditorOptions(mapboxGl: MapboxGl | null): GeoEditorOptions
     fileModes: geoEditorFileTools ? GEO_EDITOR_OPTIONS.fileModes : [],
     // Only when present: an explicit `createPopup: undefined` would override
     // the control's MapLibre default rather than fall through to it.
-    ...(mapboxGl
-      ? { createPopup: geoEditorModules!.mapbox.mapboxGeoEditorPopupFactory(mapboxGl) }
-      : {}),
+    ...(createPopup ? { createPopup } : {}),
     position: geoEditorPosition,
     attributePanelTitle: geoEditorLabels.attributePanelTitle,
     attributeSchema: geoEditorAttributeSchema(),
@@ -595,6 +673,11 @@ export function getGeoEditorOptions(mapboxGl: MapboxGl | null): GeoEditorOptions
     },
     onHistoryChange: () => syncSketchesToStore(),
     onModeChange: () => applySketchesMapDisplay(),
+    onShortcutsChange: (shortcuts) => {
+      // Reapplying notifies again, but by then nothing is left to restore.
+      const restore = geoEditorShortcutsToRestore(shortcuts);
+      if (restore) geoEditorControl?.setToolShortcuts(restore);
+    },
     onSelectionChange: (features) => {
       // Geoman renames reserved user columns on import. Restore their public
       // values before the form reads them, retaining any edits already saved
@@ -763,7 +846,7 @@ function patchChangeAction(value: unknown): void {
   };
 }
 
-function geomanLayerStylesForMap(map: maplibregl.Map, mapbox: boolean) {
+function geomanLayerStylesForMap(map: maplibregl.Map, mapbox: boolean, cesium = false) {
   const layerStyles = structuredClone(geoEditorModules!.geoman.defaultLayerStyles);
   const textFont = textFontForMapStyle(map, mapbox ? MAPBOX_TEXT_FONT : MAPLIBRE_TEXT_FONT);
 
@@ -787,7 +870,38 @@ function geomanLayerStylesForMap(map: maplibregl.Map, mapbox: boolean) {
     }
   }
 
+  // Cesium's shadow overlay does not draw MapLibre `icon-image` symbols, so
+  // add a visible circle fallback layer for `marker` shape points.
+  if (cesium) {
+    addCesiumMarkerCircleFallback(layerStyles);
+  }
+
   return layerStyles;
+}
+
+/**
+ * Append a circle fallback layer to Geoman's `marker` shape styles so point
+ * markers render and hit-test through Cesium's shadow overlay (which does not
+ * draw `icon-image` symbol layers).
+ */
+export function addCesiumMarkerCircleFallback(layerStyles: {
+  marker?: Record<string, Array<{ type: string; paint?: Record<string, unknown> }>>;
+}): void {
+  for (const [sourceName, sourceLayers] of Object.entries(layerStyles.marker ?? {})) {
+    if (!Array.isArray(sourceLayers) || sourceName === "gm_internal") continue;
+    const isTemporary = sourceName === "gm_temporary";
+    sourceLayers.push({
+      type: "circle",
+      paint: {
+        "circle-radius": 7,
+        "circle-color": isTemporary ? "#ff5600" : "#278cda",
+        "circle-opacity": 0.9,
+        "circle-stroke-color": "#ffffff",
+        "circle-stroke-width": 2,
+        "circle-stroke-opacity": 1,
+      },
+    });
+  }
 }
 
 /** Paint for Geoman's midpoint handles, distinct from its vertex markers. */
@@ -949,7 +1063,10 @@ export function withCreatedSketch(
       )) ||
     coincident(collection.features) > coincident(stored?.features);
   if (present) return collection;
-  return { ...collection, features: [...collection.features, structuredClone(created)] };
+  return {
+    ...collection,
+    features: [...collection.features, structuredClone(created)],
+  };
 }
 
 function sketchIdentity(feature: Feature): unknown {
@@ -1469,7 +1586,7 @@ function vectorSourceIdForLayer(layer: GeoLibreLayer): string | null {
 function writeBackToVectorSource(layer: GeoLibreLayer, collection: FeatureCollection): void {
   const sourceId = vectorSourceIdForLayer(layer);
   if (!sourceId) return;
-  const source = getStyleMap(appApi)?.getSource(sourceId) as
+  const source = getControlMap(appApi)?.getSource(sourceId) as
     | { setData?: (data: FeatureCollection) => void }
     | undefined;
   if (source && typeof source.setData === "function") {
@@ -2102,7 +2219,7 @@ function scheduleApplySketchesMapDisplay(): void {
 }
 
 function scheduleShowGeomanDisplayLayersOnStyleData(): void {
-  const map = getStyleMap(appApi);
+  const map = getControlMap(appApi);
   if (!map || pendingStyleDataListener) return;
 
   pendingStyleDataListener = () => {
@@ -2119,6 +2236,11 @@ function setSketchesMapLayerSuppressed(suppress: boolean): void {
   const layer = activeEditableLayer(useAppStore.getState().layers);
   if (!layer) {
     sketchesMapLayerSuppressed = false;
+    if (suppressedCesiumLayerId) {
+      const cesiumScene = isCesiumHost(appApi) ? (appApi?.getCesiumScene?.() ?? null) : null;
+      cesiumScene?.setLayerSuppressed?.(suppressedCesiumLayerId, false);
+      suppressedCesiumLayerId = null;
+    }
     return;
   }
 
@@ -2127,7 +2249,18 @@ function setSketchesMapLayerSuppressed(suppress: boolean): void {
 }
 
 function setSketchesMapLayersVisibility(layer: GeoLibreLayer): void {
-  const map = getStyleMap(appApi);
+  const cesiumScene = isCesiumHost(appApi) ? (appApi?.getCesiumScene?.() ?? null) : null;
+  if (cesiumScene?.setLayerSuppressed) {
+    if (suppressedCesiumLayerId && suppressedCesiumLayerId !== layer.id) {
+      cesiumScene.setLayerSuppressed(suppressedCesiumLayerId, false);
+      suppressedCesiumLayerId = null;
+    }
+    cesiumScene.setLayerSuppressed(layer.id, sketchesMapLayerSuppressed);
+    suppressedCesiumLayerId = sketchesMapLayerSuppressed ? layer.id : null;
+    return;
+  }
+
+  const map = getControlMap(appApi);
   if (!map) return;
 
   const visibility = layer.visible && !sketchesMapLayerSuppressed ? "visible" : "none";
@@ -2147,7 +2280,7 @@ function setGeomanDisplayLayersVisibility(
   visibility: "visible" | "none",
   matches: (layer: maplibregl.LayerSpecification) => boolean = isGeomanDisplayLayer,
 ): void {
-  const map = getStyleMap(appApi);
+  const map = getControlMap(appApi);
   if (!map) return;
   const sketchesLayer = activeEditableLayer(useAppStore.getState().layers);
   // In a session the target is intentionally store-hidden, so its `visible`
@@ -2263,7 +2396,7 @@ function geoEditorTargetAnchorLayerIds(map: maplibregl.Map, layer: GeoLibreLayer
  * does not loop.
  */
 function positionGeoEditorOverlayLayers(): void {
-  const map = getStyleMap(appApi);
+  const map = getControlMap(appApi);
   if (!map) return;
   const styleLayers = map.getStyle()?.layers;
   if (!styleLayers || styleLayers.length === 0) return;
@@ -2300,8 +2433,9 @@ function applyGeomanSketchesStyle(map: maplibregl.Map, sketchesLayer: GeoLibreLa
 
   for (const layer of style.layers) {
     if (!isGeomanDisplayLayer(layer)) continue;
-    applyGeomanDisplayLayerOpacity(map, layer, sketchesLayer.opacity);
-    applyGeomanDisplayLayerWidth(map, layer, sketchesLayer.style);
+    for (const [property, value] of Object.entries(geomanDisplayLayerPaint(layer, sketchesLayer))) {
+      setGeomanPaintProperty(map, layer.id, property, value);
+    }
     if (!isGeomanTextMarkerLayer(layer)) continue;
     try {
       map.setLayoutProperty(
@@ -2327,43 +2461,120 @@ function applyGeomanSketchesStyle(map: maplibregl.Map, sketchesLayer: GeoLibreLa
   }
 }
 
-/**
- * Mirror the Sketches layer's stroke width onto Geoman's committed-feature
- * display line layers. While the draw/edit tools are active the store Sketches
- * layer is suppressed and Geoman renders the existing features instead; without
- * this, those features fall back to Geoman's fixed default width, so a custom
- * (or scale-proportional "meters") stroke width would visibly revert. The
- * transient drawing aids (in-progress `gm_temporary-*` geometry and snap
- * guides) keep Geoman's defaults so editing stays legible.
- */
-function applyGeomanDisplayLayerWidth(
-  map: maplibregl.Map,
-  layer: maplibregl.LayerSpecification,
-  style: GeoLibreLayer["style"],
-): void {
-  if (layer.type !== "line") return;
-  const id = layer.id.toLowerCase();
-  if (!id.startsWith("gm_main") || id.includes("snap")) return;
-  setGeomanPaintProperty(map, layer.id, "line-width", lineWidthValue(style));
+/** The fill opacity the store layer draws polygons with, layer opacity included. */
+function geomanFillOpacity(style: GeoLibreLayer["style"], opacity: number): unknown {
+  return scaleByOpacity(
+    vectorFillOpacityValue(
+      style,
+      simpleStyleNumberValue(style, "fill-opacity", styleValue(style, "fillOpacity")),
+    ),
+    opacity,
+  );
 }
 
-function applyGeomanDisplayLayerOpacity(
-  map: maplibregl.Map,
-  layer: maplibregl.LayerSpecification,
+/**
+ * The paint that makes one of Geoman's committed-feature layers draw the way
+ * the store layer it stands in for does.
+ *
+ * While a draw or edit tool is active the store layer is hidden and Geoman
+ * renders its features instead. Left alone, those fall back to Geoman's fixed
+ * blue at the layer's full opacity, so a styled layer changes colour and a
+ * translucent fill turns solid over the imagery being traced for as long as
+ * the tool stays armed. The values match `fillPaint`, `linePaint` and
+ * `circlePaint` in @geolibre/map (asserted by `geo-editor-plugin.test.ts`),
+ * minus the blend-mode compositing keys and the fill hairline, which are not
+ * Geoman's to carry.
+ *
+ * A dash or blur the style does not set is `null`, the value
+ * `setPaintProperty` takes as a reset, so one an earlier style applied clears.
+ *
+ * @param type - The Geoman layer's type.
+ * @param style - The store layer's style.
+ * @param opacity - The store layer's opacity.
+ * @returns The paint to apply, or `null` for a layer type left as Geoman draws it.
+ */
+export function geomanCommittedLayerPaint(
+  type: string,
+  style: GeoLibreLayer["style"],
   opacity: number,
-): void {
-  if (layer.type === "circle") {
-    setGeomanPaintProperty(map, layer.id, "circle-opacity", opacity);
-    setGeomanPaintProperty(map, layer.id, "circle-stroke-opacity", opacity);
-  } else if (layer.type === "line") {
-    setGeomanPaintProperty(map, layer.id, "line-opacity", opacity);
-  } else if (layer.type === "fill") {
-    setGeomanPaintProperty(map, layer.id, "fill-opacity", opacity);
-  } else if (layer.type === "fill-extrusion") {
-    setGeomanPaintProperty(map, layer.id, "fill-extrusion-opacity", opacity);
-  } else if (layer.type === "symbol") {
-    setGeomanPaintProperty(map, layer.id, "icon-opacity", opacity);
-    setGeomanPaintProperty(map, layer.id, "text-opacity", opacity);
+): Record<string, unknown> | null {
+  if (type === "fill") {
+    return {
+      "fill-color": vectorFillColorValue(style),
+      "fill-opacity": geomanFillOpacity(style, opacity),
+    };
+  }
+  if (type === "line") {
+    const blur = strokeBlurValue(style);
+    return {
+      "line-color": vectorLineColorValue(style),
+      "line-width": lineWidthValue(style),
+      "line-opacity": scaleByOpacity(strokeOpacityPaintValue(style), opacity),
+      "line-dasharray": strokeDashValue(style),
+      "line-blur": blur > 0 ? blur : null,
+    };
+  }
+  if (type === "circle") {
+    return {
+      "circle-color": vectorCircleColorValue(style),
+      "circle-radius": circleRadiusValue(style),
+      "circle-opacity": scaleByOpacity(
+        vectorFillOpacityValue(
+          style,
+          simpleStyleNumberValue(style, "marker-opacity", styleValue(style, "fillOpacity")),
+        ),
+        opacity,
+      ),
+      "circle-stroke-color": vectorOutlineColorValue(style),
+      "circle-stroke-width": vectorStrokeWidthValue(style, styleValue(style, "strokeWidth")),
+      "circle-stroke-opacity": scaleByOpacity(strokeOpacityPaintValue(style), opacity),
+    };
+  }
+  return null;
+}
+
+/**
+ * The paint one Geoman display layer takes from the store layer it stands in
+ * for.
+ *
+ * A committed-feature layer draws the way the store layer does
+ * ({@link geomanCommittedLayerPaint}). Everything else is a transient drawing
+ * aid (the in-progress `gm_temporary-*` geometry, vertex handles, snap guides)
+ * that keeps Geoman's own colours so editing stays legible, and only fades
+ * with the store layer's opacity. A fill among them also takes the style's
+ * flat fill opacity: at the bare layer opacity a polygon being drawn would
+ * cover what it is traced over. That is deliberate even for a low or zero fill
+ * opacity, where the shape in progress shows as its outline alone, the way it
+ * will once committed. The flat value is used, not the data-driven one, since
+ * a shape in progress has none of the properties a rule or simplestyle
+ * expression reads and would fall back to MapLibre's opaque default.
+ *
+ * @param layer - The Geoman style layer.
+ * @param storeLayer - The Sketches layer, or the layer a session is editing.
+ * @returns The paint properties to set on `layer`.
+ */
+export function geomanDisplayLayerPaint(
+  layer: maplibregl.LayerSpecification,
+  storeLayer: Pick<GeoLibreLayer, "style" | "opacity">,
+): Record<string, unknown> {
+  const { style, opacity } = storeLayer;
+  if (isGeomanCommittedDisplayLayer(layer) && !layer.id.toLowerCase().includes("snap")) {
+    const committed = geomanCommittedLayerPaint(layer.type, style, opacity);
+    if (committed) return committed;
+  }
+  switch (layer.type) {
+    case "circle":
+      return { "circle-opacity": opacity, "circle-stroke-opacity": opacity };
+    case "line":
+      return { "line-opacity": opacity };
+    case "fill":
+      return { "fill-opacity": styleValue(style, "fillOpacity") * opacity };
+    case "fill-extrusion":
+      return { "fill-extrusion-opacity": opacity };
+    case "symbol":
+      return { "icon-opacity": opacity, "text-opacity": opacity };
+    default:
+      return {};
   }
 }
 

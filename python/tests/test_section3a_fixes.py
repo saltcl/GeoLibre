@@ -6,6 +6,7 @@ import inspect
 import json
 import sys
 import types
+import warnings
 from unittest.mock import MagicMock
 
 import pytest
@@ -154,6 +155,90 @@ def test_render_project_html_normalizes_app_origin():
     assert '"http://[::1]:5173"' in html_ipv6
 
 
+def _no_export_layer(name, source=None, *, layer_type="geojson"):
+    return {
+        "id": name,
+        "name": name,
+        "type": layer_type,
+        "source": source or {"type": "geojson"},
+        "capabilities": {"export": False},
+        "geojson": {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                }
+            ],
+        },
+        "metadata": {},
+    }
+
+
+def test_render_project_html_warns_when_a_layer_is_left_empty():
+    embedded_only = _no_export_layer("EmbeddedOnly")
+    embedded_only["metadata"] = {"embeddedGeoJSON": embedded_only.pop("geojson")}
+    geojson_with_original_url = _no_export_layer("GeoJsonOrigUrl")
+    geojson_with_original_url["metadata"] = {"originalUrl": "https://example.com/only-meta.geojson"}
+    geojson_with_tiles = _no_export_layer(
+        "GeoJsonTiles", {"type": "geojson", "tiles": ["https://example.com/{z}/{x}/{y}.pbf"]}
+    )
+    project = {
+        "layers": [
+            _no_export_layer("Hexagons"),
+            embedded_only,
+            geojson_with_original_url,
+            geojson_with_tiles,
+        ]
+    }
+    with pytest.warns(
+        UserWarning,
+        match=(
+            "render empty in the exported page: "
+            "Hexagons, EmbeddedOnly, GeoJsonOrigUrl, GeoJsonTiles"
+        ),
+    ):
+        html = render_project_html(project)
+    assert '"features"' not in html
+
+
+def test_render_project_html_does_not_warn_for_url_backed_or_exportable_layers():
+    url_backed = _no_export_layer(
+        "Remote", {"type": "geojson", "data": "https://example.com/a.geojson"}
+    )
+    padded_upper_url = _no_export_layer(
+        "Upper", {"type": "geojson", "url": "  HTTPS://example.com/b.geojson  "}
+    )
+    tiles_backed = _no_export_layer(
+        "Tiles",
+        {"type": "vector", "tiles": ["https://example.com/{z}/{x}/{y}.pbf"]},
+        layer_type="vector-tiles",
+    )
+    original_url_backed = _no_export_layer("OriginalUrl", layer_type="xyz")
+    original_url_backed["metadata"] = {"originalUrl": "https://example.com/{z}/{x}/{y}.png"}
+    inline_source_data = _no_export_layer(
+        "SourceDataObj",
+        {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
+    )
+    exportable = _no_export_layer("Open")
+    exportable["capabilities"] = {"export": True}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        render_project_html(
+            {
+                "layers": [
+                    url_backed,
+                    padded_upper_url,
+                    tiles_backed,
+                    original_url_backed,
+                    inline_source_data,
+                    exportable,
+                ]
+            }
+        )
+
+
 def test_tabular_records_raises_for_missing_file_path():
     with pytest.raises(FileNotFoundError, match="missing/cities.csv"):
         Map._tabular_records("missing/cities.csv")
@@ -184,12 +269,15 @@ def test_live_relay_ipv6_url_and_pid_alive(monkeypatch):
     assert mcp_live._pid_alive(12345) is False
 
 
-def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
+def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch, tmp_path):
     class FakeTileOutsideBounds(Exception):
         pass
 
     class FakeReader:
         def __init__(self, _path):
+            pass
+
+        def close(self):
             pass
 
         def __enter__(self):
@@ -214,6 +302,9 @@ def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
     monkeypatch.setitem(sys.modules, "rio_tiler.errors", fake_errors)
     monkeypatch.setitem(sys.modules, "rio_tiler.io", fake_io)
 
+    fake_tif = tmp_path / "fake.tif"
+    fake_tif.write_bytes(b"")
+
     handler = object.__new__(_QuietHandler)
     statuses: list[int] = []
     headers: list[tuple[str, str]] = []
@@ -222,6 +313,8 @@ def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
     handler.end_headers = lambda: None  # type: ignore[method-assign]
     handler.send_error = lambda code, msg="": statuses.append(code)  # type: ignore[method-assign]
 
-    handler._serve_raster_tile(("/tmp/fake.tif", None, None, None, 5, 99, 99), head_only=False)
+    handler._serve_raster_tile(
+        ("tok-outside", fake_tif, None, None, None, 5, 99, 99), head_only=False
+    )
     assert statuses == [204]
     assert ("Access-Control-Allow-Origin", "*") in headers

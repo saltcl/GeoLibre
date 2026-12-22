@@ -25,8 +25,8 @@ dependencies = ["anywidget>=0.9", "traitlets>=5", "jupyter-ui-poll>=0.2"]
 # `all` is the union of the data extras. It now pulls in the raster stack
 # (rasterio ships GDAL), so installs that only need GeoDataFrames and local
 # vector files can ask for `vector` instead.
-all = ["geopandas", "shapely", "xarray", "rioxarray", "rasterio", "rio-tiler"]
-vector = ["geopandas", "shapely"]
+all = ["geopandas", "pyogrio", "shapely", "xarray", "rioxarray", "rasterio", "rio-tiler"]
+vector = ["geopandas", "pyogrio", "shapely"]
 raster = ["xarray", "rioxarray", "rasterio", "rio-tiler"]
 dash = ["dash>=2.16"]
 # Point cloud label files: pre-labelling a LiDAR layer with Whitebox and
@@ -52,6 +52,7 @@ dev = [
 ]
 
 [project.scripts]
+geolibre = "geolibre.cli:main"
 # geolibre.mcp:main, not geolibre.mcp.server:main — the package-level wrapper
 # turns a missing `mcp` extra into an actionable message instead of a traceback.
 geolibre-mcp = "geolibre.mcp:main"

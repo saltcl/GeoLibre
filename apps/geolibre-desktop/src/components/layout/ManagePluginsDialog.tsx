@@ -1,6 +1,11 @@
 import { isAllowedPluginManifestUrl } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import {
+  checkPluginApiCompatibility,
+  resolveHostPluginApiVersion,
+} from "@geolibre/plugins/runtime";
+import { invoke } from "@tauri-apps/api/core";
+import {
   Button,
   Dialog,
   DialogContent,
@@ -28,6 +33,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ComponentType,
@@ -68,8 +74,10 @@ import {
   pickLocalPathWithFallback,
 } from "../../lib/tauri-io";
 import { openExternalLink } from "../../lib/open-external";
+import { notify } from "../../lib/notify";
 import { pluginDisplayName } from "../../lib/plugin-display-name";
 import { getDeploymentPolicy } from "../../lib/deployment-env";
+import { useDeploymentPolicy } from "../../hooks/useDeploymentPolicy";
 import {
   evaluatePlugin,
   pluginPolicyDenialMessage,
@@ -129,8 +137,9 @@ export function ManagePluginsDialog({
   const { t } = useTranslation();
   const desktopSettings = useDesktopSettingsStore((s) => s.desktopSettings);
   const setDesktopSettings = useDesktopSettingsStore((s) => s.setDesktopSettings);
-  const policy = getDeploymentPolicy();
+  const policy = useDeploymentPolicy();
   const allowSideload = policy?.plugins?.sideload !== false;
+  const policyRegistryUrl = policy?.plugins?.registryUrl;
 
   const [section, setSection] = useState<ManageSection>("all");
   const [registry, setRegistry] = useState<RegistryState>({
@@ -142,7 +151,9 @@ export function ManagePluginsDialog({
   const [reloadToken, setReloadToken] = useState(0);
   const [actionError, setActionError] = useState<(PolicyErrorState & { id: string }) | null>(null);
   const [newDirectory, setNewDirectory] = useState("");
+  const directoryDraftVersionRef = useRef(0);
   const [newManifestUrl, setNewManifestUrl] = useState("");
+  const [directoryError, setDirectoryError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<PolicyErrorState | null>(null);
@@ -162,6 +173,9 @@ export function ManagePluginsDialog({
     if (!open) return;
     void refreshWebPlugins();
   }, [open, refreshWebPlugins]);
+
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     if (!open) return;
@@ -193,7 +207,7 @@ export function ManagePluginsDialog({
             ? "Plugin registry request timed out. Check your connection and try again."
             : error instanceof Error
               ? error.message
-              : t("managePlugins.errorLoadRegistry"),
+              : tRef.current("managePlugins.errorLoadRegistry"),
         });
       });
     return () => {
@@ -202,7 +216,7 @@ export function ManagePluginsDialog({
       // leave it running to completion on a slow connection.
       abortController.abort();
     };
-  }, [open, reloadToken]);
+  }, [open, reloadToken, policyRegistryUrl]);
 
   // Re-render when the plugin manager changes so installed/version state stays
   // live as plugins register, unregister, or upgrade. The version drives the
@@ -218,6 +232,7 @@ export function ManagePluginsDialog({
       versions.set(plugin.id, plugin.version);
     }
     return versions;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- managerVersion invalidates this memo when the external plugin manager changes
   }, [managerVersion]);
   const externalLoadIssues = useSyncExternalStore(
     subscribeToExternalPluginLoads,
@@ -343,25 +358,63 @@ export function ManagePluginsDialog({
         setBusyId(null);
       }
     },
-    [isHeldBackUpdate, mapControllerRef],
+    [isHeldBackUpdate, mapControllerRef, t],
   );
 
   const addDirectory = useCallback(
-    (path: string) => {
+    async (path: string, fromInput = true) => {
       if (getDeploymentPolicy()?.plugins?.sideload === false) return;
       const trimmed = path.trim();
       if (!trimmed) return;
+      const submittedVersion = directoryDraftVersionRef.current;
+      let resolvedPath = trimmed;
+      let restartRequired = false;
+      let sessionOnly = false;
+      if (isTauri()) {
+        try {
+          const result = await invoke<
+            string | { path: string; restartRequired?: boolean; sessionOnly?: boolean }
+          >("authorize_external_plugin_directory", {
+            path: trimmed,
+          });
+          if (typeof result === "string") {
+            resolvedPath = result;
+          } else {
+            resolvedPath = result.path;
+            restartRequired = Boolean(result.restartRequired);
+            sessionOnly = Boolean(result.sessionOnly);
+          }
+        } catch (error: unknown) {
+          if (!fromInput || directoryDraftVersionRef.current === submittedVersion) {
+            setDirectoryError(error instanceof Error ? error.message : String(error));
+          }
+          return;
+        }
+      }
       const current = useDesktopSettingsStore.getState().desktopSettings;
       setDesktopSettings({
         ...current,
         additionalPluginDirectories: mergeStringLists(current.additionalPluginDirectories, [
-          trimmed,
+          resolvedPath,
         ]),
       });
-      setNewDirectory("");
-      setSettingsError(null);
+      if (restartRequired) {
+        notify.info(t("managePlugins.directoryRestoredNextLaunch", { path: resolvedPath }), {
+          dedupeKey: `plugin-dir-restored:${resolvedPath}`,
+        });
+      } else if (sessionOnly) {
+        notify.warning(t("managePlugins.directorySessionOnly", { path: resolvedPath }), {
+          dedupeKey: `plugin-dir-session-only:${resolvedPath}`,
+        });
+      }
+      if (fromInput && directoryDraftVersionRef.current === submittedVersion) {
+        setNewDirectory("");
+        setDirectoryError(null);
+      } else if (!fromInput) {
+        setDirectoryError(null);
+      }
     },
-    [setDesktopSettings],
+    [setDesktopSettings, t],
   );
 
   const removeDirectory = useCallback(
@@ -381,13 +434,13 @@ export function ManagePluginsDialog({
     if (getDeploymentPolicy()?.plugins?.sideload === false) return;
     try {
       const path = await pickLocalPathWithFallback({ directory: true });
-      if (path) addDirectory(path);
+      if (path) await addDirectory(path, false);
     } catch (error) {
-      setSettingsError(
+      setDirectoryError(
         error instanceof Error ? error.message : t("managePlugins.errorDirectoryPicker"),
       );
     }
-  }, [addDirectory]);
+  }, [addDirectory, t]);
 
   const installFromFile = useCallback(async () => {
     if (getDeploymentPolicy()?.plugins?.sideload === false) return;
@@ -431,7 +484,7 @@ export function ManagePluginsDialog({
     } finally {
       setInstalling(false);
     }
-  }, [mapControllerRef, refreshWebPlugins]);
+  }, [mapControllerRef, refreshWebPlugins, t]);
 
   const removeWebPlugin = useCallback(
     async (id: string) => {
@@ -447,7 +500,7 @@ export function ManagePluginsDialog({
         });
       }
     },
-    [mapControllerRef, refreshWebPlugins],
+    [mapControllerRef, refreshWebPlugins, t],
   );
 
   const reloadArchivePlugin = useCallback(
@@ -566,6 +619,7 @@ export function ManagePluginsDialog({
               i18nKey="managePlugins.description"
               components={{
                 registryLink: (
+                  // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
                   <a
                     href="https://plugins.geolibre.app"
                     target="_blank"
@@ -608,6 +662,7 @@ export function ManagePluginsDialog({
                 manifestUrls={desktopSettings.pluginManifestUrls}
                 newDirectory={newDirectory}
                 newManifestUrl={newManifestUrl}
+                directoryError={directoryError}
                 error={settingsError}
                 installing={installing}
                 installError={installError}
@@ -616,12 +671,16 @@ export function ManagePluginsDialog({
                 onInstallFromFile={() => void installFromFile()}
                 onReloadFromFile={(id) => void reloadArchivePlugin(id)}
                 onUninstallFromFile={(id) => void removeWebPlugin(id)}
-                onNewDirectoryChange={setNewDirectory}
+                onNewDirectoryChange={(value) => {
+                  directoryDraftVersionRef.current += 1;
+                  setNewDirectory(value);
+                  setDirectoryError(null);
+                }}
                 onNewManifestUrlChange={(value) => {
                   setNewManifestUrl(value);
                   setSettingsError(null);
                 }}
-                onAddDirectory={() => addDirectory(newDirectory)}
+                onAddDirectory={() => void addDirectory(newDirectory)}
                 onBrowseDirectory={() => void browseDirectory()}
                 onRemoveDirectory={removeDirectory}
                 onAddManifestUrl={addManifestUrl}
@@ -686,7 +745,15 @@ export function ManagePluginsDialog({
                 {registry.status === "ready" &&
                   visibleEntries.map((entry) => {
                     const installed = isInstalled(entry);
-                    const compatible = satisfiesMinVersion(APP_VERSION, entry.minGeoLibreVersion);
+                    const appVersionCompatible = satisfiesMinVersion(
+                      APP_VERSION,
+                      entry.minGeoLibreVersion,
+                    );
+                    const apiCompatibility = checkPluginApiCompatibility(
+                      entry,
+                      resolveHostPluginApiVersion(),
+                    );
+                    const compatible = appVersionCompatible && apiCompatibility.compatible;
                     const updateAvailable = isUpgradeable(entry);
                     const loadPending = isLoadPending(entry);
                     const heldBackUpdate = isHeldBackUpdate(entry);
@@ -749,11 +816,26 @@ export function ManagePluginsDialog({
                                 {t("managePlugins.updateAvailable")}
                               </span>
                             ) : null}
-                            {!compatible ? (
+                            {!appVersionCompatible ? (
                               <span className="text-destructive">
                                 {t("managePlugins.requiresVersion", {
                                   version: entry.minGeoLibreVersion,
                                 })}
+                              </span>
+                            ) : null}
+                            {!apiCompatibility.compatible ? (
+                              <span className="text-destructive">
+                                {apiCompatibility.reason === "invalid-declaration"
+                                  ? t("managePlugins.apiVersionInvalid", {
+                                      name: displayName,
+                                      required: apiCompatibility.declaredApiVersion,
+                                      host: apiCompatibility.hostApiVersion,
+                                    })
+                                  : t("managePlugins.apiIncompatible", {
+                                      name: displayName,
+                                      required: apiCompatibility.declaredApiVersion,
+                                      host: apiCompatibility.hostApiVersion,
+                                    })}
                               </span>
                             ) : null}
                           </div>
@@ -821,7 +903,8 @@ export function ManagePluginsDialog({
                                   type="button"
                                   size="sm"
                                   variant="outline"
-                                  disabled={busyId === entry.id}
+                                  // Prevent updating into a release incompatible with this app or plugin API version.
+                                  disabled={busyId === entry.id || !compatible}
                                   aria-label={t("managePlugins.updateAria", { name: displayName })}
                                   onClick={() => void handleUpgrade(entry)}
                                 >
@@ -892,6 +975,7 @@ interface SettingsTabProps {
   manifestUrls: string[];
   newDirectory: string;
   newManifestUrl: string;
+  directoryError: string | null;
   error: string | null;
   installing: boolean;
   installError: PolicyErrorState | null;
@@ -915,6 +999,7 @@ function SettingsTab({
   manifestUrls,
   newDirectory,
   newManifestUrl,
+  directoryError,
   error,
   installing,
   installError,
@@ -1079,6 +1164,7 @@ function SettingsTab({
               </Button>
             </div>
           ) : null}
+          {directoryError ? <p className="text-xs text-destructive">{directoryError}</p> : null}
           {directories.length === 0 ? (
             <div className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
               {t("managePlugins.noDirectories")}

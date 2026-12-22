@@ -1,5 +1,6 @@
 import {
   applyGroupEffects,
+  applySecondaryPaneOverrides,
   useAppStore,
   type GeoLibreLayer,
   type MapViewState,
@@ -7,6 +8,7 @@ import {
 import { memo, useEffect, useMemo, useRef } from "react";
 import { createMapController, type MapController } from "./map-controller";
 import { createMapResizeScheduler } from "./map-resize";
+import { useBasemapLabelLanguage } from "./use-basemap-label-language";
 import "maplibre-gl/dist/maplibre-gl.css";
 
 export interface SecondaryMapCanvasProps {
@@ -43,6 +45,7 @@ export const SecondaryMapCanvas = memo(function SecondaryMapCanvas({
 
   const entry = useAppStore((s) => s.secondaryMapViews.find((pane) => pane.id === viewId));
   const syncView = useAppStore((s) => s.mapLayout.syncView);
+  const syncLayers = useAppStore((s) => Boolean(s.mapLayout.syncLayers));
   const mapPreferences = useAppStore((s) => s.preferences.map);
   const layers = useAppStore((s) => s.layers);
   const layerGroups = useAppStore((s) => s.layerGroups);
@@ -52,23 +55,26 @@ export const SecondaryMapCanvas = memo(function SecondaryMapCanvas({
   const basemapVisible = useAppStore((s) => s.basemapVisible);
   const basemapOpacity = useAppStore((s) => s.basemapOpacity);
   const blankBackgroundColor = useAppStore((s) => s.blankBackgroundColor);
+  const basemapLabelLanguage = useBasemapLabelLanguage();
 
   // Camera primitives, split out so the apply effects depend on values rather
   // than object identity (a new `mapView` object with equal values is a no-op).
   const globalView = useAppStore((s) => s.mapView);
   const entryView = entry?.view;
   const layerVisibility = entry?.layerVisibility;
+  const layerStyles = entry?.layerStyles;
 
-  // The shared layers with this pane's per-layer visibility overrides applied.
-  const paneLayers = useMemo<GeoLibreLayer[]>(() => {
-    if (!layerVisibility) return layers;
-    return layers.map((layer) => {
-      const override = layerVisibility[layer.id];
-      return override === undefined || override === layer.visible
-        ? layer
-        : { ...layer, visible: override };
-    });
-  }, [layers, layerVisibility]);
+  // The shared layers with this pane's per-layer visibility and style overrides
+  // applied (skipped when `syncLayers` locks all panes to the primary map).
+  const paneLayers = useMemo<GeoLibreLayer[]>(
+    () =>
+      applySecondaryPaneOverrides(
+        layers,
+        layerVisibility ? { layerVisibility, layerStyles } : undefined,
+        syncLayers,
+      ),
+    [layers, layerVisibility, layerStyles, syncLayers],
+  );
 
   // Create the map exactly once. The deps are intentionally empty; everything
   // it reads is captured from the latest store state at mount time.
@@ -88,6 +94,7 @@ export const SecondaryMapCanvas = memo(function SecondaryMapCanvas({
       // No layer control: the shared layers/basemap are owned by the primary
       // map and the global store, so a second control here would fight them.
       controlVisibility: { "layer-control": false },
+      allowExternalBridge: false,
     });
     controller.current = mc;
 
@@ -163,6 +170,10 @@ export const SecondaryMapCanvas = memo(function SecondaryMapCanvas({
   }, [basemapOpacity]);
 
   useEffect(() => {
+    controller.current?.setBasemapLabelLanguage(basemapLabelLanguage);
+  }, [basemapLabelLanguage]);
+
+  useEffect(() => {
     controller.current?.setBlankBackgroundColor(blankBackgroundColor);
     if (blankBackgroundColor !== null || typeof MutationObserver === "undefined") return;
     const observer = new MutationObserver(() => controller.current?.setBlankBackgroundColor(null));
@@ -179,32 +190,22 @@ export const SecondaryMapCanvas = memo(function SecondaryMapCanvas({
 
   // Synced: follow the global (shared) camera. Depend on primitives so an
   // equal-valued mapView object does not re-apply.
+  const globalLng = globalView.center[0];
+  const globalLat = globalView.center[1];
   useEffect(() => {
     if (!syncView) return;
     controller.current?.applyView(globalView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    syncView,
-    globalView.center[0],
-    globalView.center[1],
-    globalView.zoom,
-    globalView.bearing,
-    globalView.pitch,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
+  }, [syncView, globalLng, globalLat, globalView.zoom, globalView.bearing, globalView.pitch]);
 
   // Not synced: follow this pane's own saved camera (e.g. external edits).
+  const entryLng = entryView?.center[0];
+  const entryLat = entryView?.center[1];
   useEffect(() => {
     if (syncView || !entryView) return;
     controller.current?.applyView(entryView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    syncView,
-    entryView?.center[0],
-    entryView?.center[1],
-    entryView?.zoom,
-    entryView?.bearing,
-    entryView?.pitch,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
+  }, [syncView, entryLng, entryLat, entryView?.zoom, entryView?.bearing, entryView?.pitch]);
 
   return (
     <div

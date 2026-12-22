@@ -39,6 +39,7 @@ export function buildProjectSnapshot(
     basemapVisible: state.basemapVisible,
     basemapOpacity: state.basemapOpacity,
     blankBackgroundColor: state.blankBackgroundColor,
+    basemapLabelLanguage: state.basemapLabelLanguage,
     // History and external snapshots must preserve the current edited data.
     // File saves use their own explicit embedding choice before serialization.
     // A URL-referenced GeoJSON layer's fetched features are left out, as on
@@ -59,6 +60,7 @@ export function buildProjectSnapshot(
     processingHistory: state.processingHistory,
     obia: state.obiaWorkbench ?? undefined,
     widgets: state.widgets,
+    appParameters: state.appParameters,
     bookmarks: state.bookmarks,
     bookmarkGroups: state.bookmarkGroups,
     dashboardColumns: state.dashboardColumns,
@@ -66,6 +68,7 @@ export function buildProjectSnapshot(
     secondaryMapViews: state.secondaryMapViews,
     primaryMapLabel: state.primaryMapLabel,
     primaryRenderer: state.primaryRenderer,
+    overviewMap: state.overviewMap,
     styleLibrary: state.projectStyleLibrary,
     comments: state.comments,
     interaction: state.projectInteraction,

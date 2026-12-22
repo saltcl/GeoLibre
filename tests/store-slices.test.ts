@@ -38,18 +38,22 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
   const rerun: ProcessingRerunRequest = { kind: "vector", toolId: "buffer", parameters: {} };
   return [
     ["setProcessingOpen", () => store().setProcessingOpen(true)],
+    ["setOgcProcessesOpen", () => store().setOgcProcessesOpen(true)],
     ["setProcessingInitialTool", () => store().setProcessingInitialTool("slope")],
     ["setConversionOpen", () => store().setConversionOpen("vector-to-vector")],
     ["setVectorToolOpen", () => store().setVectorToolOpen("buffer")],
     ["setNetworkToolOpen", () => store().setNetworkToolOpen("isochrone")],
     ["setStatisticsToolOpen", () => store().setStatisticsToolOpen("global-morans-i")],
     ["setRasterToolOpen", () => store().setRasterToolOpen("hillshade")],
+    ["setChangeDetectionOpen", () => store().setChangeDetectionOpen(true)],
+    ["setEmbeddingAnalyticsOpen", () => store().setEmbeddingAnalyticsOpen(true)],
     ["setSegmentationOpen", () => store().setSegmentationOpen(true)],
     ["setObjectDetectionOpen", () => store().setObjectDetectionOpen(true)],
     ["setSegmentEverythingOpen", () => store().setSegmentEverythingOpen(true)],
     ["setGeocodeOpen", () => store().setGeocodeOpen(true)],
     ["setSqlWorkspaceOpen", () => store().setSqlWorkspaceOpen(true)],
     ["setLoadEditorFeaturesOpen", () => store().setLoadEditorFeaturesOpen(true, layerId)],
+    ["setPerFeatureExportOpen", () => store().setPerFeatureExportOpen(true, layerId)],
     ["setPythonConsoleOpen", () => store().setPythonConsoleOpen(true)],
     ["setNotebookOpen", () => store().setNotebookOpen(true)],
     ["setAssistantOpen", () => store().setAssistantOpen(true)],
@@ -74,6 +78,7 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
     ["setSelectByLocationOpen", () => store().setSelectByLocationOpen(true, layerId)],
     ["setProcessingRerun", () => store().setProcessingRerun(rerun)],
     ["setZoomToSelectedFeature", () => store().setZoomToSelectedFeature(true)],
+    ["setShowEdgeLengths", () => store().setShowEdgeLengths(true)],
     ["setCollaborateDialogOpen", () => store().setCollaborateDialogOpen(true)],
   ];
 }
@@ -103,6 +108,8 @@ describe("app store undo history after the slice split", () => {
     const snapshot = partializeHistory(store());
     assert.equal("ui" in snapshot, false);
     assert.deepEqual(Object.keys(snapshot).sort(), [
+      "appParameters",
+      "basemapLabelLanguage",
       "basemapOpacity",
       "basemapStyleUrl",
       "basemapVisible",

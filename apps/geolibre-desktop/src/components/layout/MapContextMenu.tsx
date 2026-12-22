@@ -3,6 +3,7 @@ import { rendererCapabilities, type MapEngine } from "@geolibre/map";
 import { isGeoEditorUsingRightClick } from "@geolibre/plugins/geo-editor-state";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -48,6 +49,8 @@ import {
   bufferPresetsFor,
   clickedPointLayer,
   formatBufferDistance,
+  openQuickBufferInProcessing,
+  openQuickTravelTimeInProcessing,
   QUICK_TRAVEL_CONTOURS,
   QUICK_TRAVEL_CONTOURS_LABEL,
   runQuickAnalysis,
@@ -58,7 +61,15 @@ import { useCogoTool } from "../../lib/cogo-store";
 import { useLineOfSightTool } from "../../lib/line-of-sight-store";
 import { useNavigationTool } from "../../lib/navigation/store";
 import { hasRoutingConsent, recordRoutingConsent } from "../../lib/routing-consent";
+import { translateQuickAnalysisDemError } from "../../lib/quick-analysis-dem-settings";
 import { runViewshed } from "../../lib/run-viewshed";
+import { useTerrainVisibility } from "../../lib/terrain-visibility-settings";
+import { requestAssistantBriefing } from "../../lib/assistant-prompt-request";
+import {
+  briefingRadiusForViewport,
+  buildAreaBriefing,
+  buildSpatialBriefingLabels,
+} from "../../lib/spatial-briefing";
 import { RoutingConsentDialog } from "./RoutingConsentDialog";
 
 interface ContextMenuState {
@@ -224,6 +235,23 @@ export function MapContextMenu({
     onExplorePlace?.(menu.lat, menu.lng);
   }, [menu, onExplorePlace]);
 
+  // Synthesize an "Explain This Area" spatial briefing around the clicked point
+  // and open the AI Assistant panel with preview cards and a drafted prompt.
+  const explainThisArea = useCallback(() => {
+    if (!menu) return;
+    const engine = mapControllerRef.current;
+    const radiusMeters = briefingRadiusForViewport(
+      engine?.getViewBounds(),
+      liveContextZoom(engine),
+    );
+    const store = useAppStore.getState();
+    const briefing = buildAreaBriefing([menu.lng, menu.lat], radiusMeters, store.layers, {
+      labels: buildSpatialBriefingLabels(t),
+    });
+    requestAssistantBriefing(briefing);
+    store.setAssistantOpen(true);
+  }, [menu, mapControllerRef, t]);
+
   // Read the live zoom so the external site opens at the on-screen scale; if
   // the map was torn down between right-click and selection, fall back to a
   // city-level view rather than dropping the action.
@@ -246,7 +274,6 @@ export function MapContextMenu({
   // unit system so the menu speaks in the units the map is already labelled in.
   const scaleUnit = useAppStore((s) => s.preferences.map.scaleUnit);
   const bufferPresets = useMemo(() => bufferPresetsFor(scaleUnit), [scaleUnit]);
-  const setVectorToolOpen = useAppStore((s) => s.setVectorToolOpen);
 
   const formatViewshedRadius = useCallback(
     (meters: number) => formatContextViewshedRadius(meters, scaleUnit, i18n.language, t),
@@ -259,6 +286,8 @@ export function MapContextMenu({
   );
 
   const [viewshedBusy, setViewshedBusy] = useState(false);
+  const viewshedCurvature = useTerrainVisibility((s) => s.curvature);
+  const updateTerrainVisibility = useTerrainVisibility((s) => s.update);
   const viewshedAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => viewshedAbortRef.current?.abort(), []);
   const viewshedHere = useCallback(
@@ -297,7 +326,8 @@ export function MapContextMenu({
                   phase: "error",
                   toolName,
                   message:
-                    error instanceof Error ? error.message : t("quickAnalysis.viewshedNoResult"),
+                    translateQuickAnalysisDemError(error, t) ??
+                    (error instanceof Error ? error.message : t("quickAnalysis.viewshedNoResult")),
                 },
           );
         })
@@ -349,11 +379,21 @@ export function MapContextMenu({
     [menu, t, formatDistance, mapControllerRef],
   );
 
+  const bufferCustomHere = useCallback(() => {
+    if (!menu) return;
+    openQuickBufferInProcessing(menu.lng, menu.lat, {
+      scaleUnit,
+      pointLayerName: t("quickAnalysis.clickedPointLayerName"),
+    });
+  }, [menu, scaleUnit, t]);
+
   // Travel time sends the clicked coordinate to a public Valhalla server, so it
   // is gated on the same one-time privacy notice as the Network tools — that
   // consent flag is documented as covering every activation path, and a menu
   // item that skipped it would send coordinates without the notice.
-  const [pendingTravelMode, setPendingTravelMode] = useState<"auto" | "pedestrian" | null>(null);
+  const [pendingTravelAction, setPendingTravelAction] = useState<
+    { kind: "run"; mode: "auto" | "pedestrian" } | { kind: "custom" } | null
+  >(null);
   // The coordinate is captured when the notice opens: `menu` is cleared by the
   // next right-click, and the run must use the point the user actually chose.
   const pendingTravelPoint = useRef<{ lng: number; lat: number } | null>(null);
@@ -391,22 +431,41 @@ export function MapContextMenu({
         return;
       }
       pendingTravelPoint.current = { lng: menu.lng, lat: menu.lat };
-      setPendingTravelMode(mode);
+      setPendingTravelAction({ kind: "run", mode });
     },
     [menu, runTravelTime],
   );
 
+  const travelTimeCustomHere = useCallback(() => {
+    if (!menu) return;
+    if (hasRoutingConsent()) {
+      openQuickTravelTimeInProcessing(menu.lng, menu.lat, {
+        pointLayerName: t("quickAnalysis.clickedPointLayerName"),
+      });
+      return;
+    }
+    pendingTravelPoint.current = { lng: menu.lng, lat: menu.lat };
+    setPendingTravelAction({ kind: "custom" });
+  }, [menu, t]);
+
   const confirmTravelTime = useCallback(() => {
     const point = pendingTravelPoint.current;
-    const mode = pendingTravelMode;
+    const action = pendingTravelAction;
     recordRoutingConsent();
-    setPendingTravelMode(null);
+    setPendingTravelAction(null);
     pendingTravelPoint.current = null;
-    if (mode && point) runTravelTime(mode, point.lng, point.lat);
-  }, [pendingTravelMode, runTravelTime]);
+    if (!action || !point) return;
+    if (action.kind === "custom") {
+      openQuickTravelTimeInProcessing(point.lng, point.lat, {
+        pointLayerName: t("quickAnalysis.clickedPointLayerName"),
+      });
+    } else {
+      runTravelTime(action.mode, point.lng, point.lat);
+    }
+  }, [pendingTravelAction, runTravelTime, t]);
 
   const cancelTravelTime = useCallback(() => {
-    setPendingTravelMode(null);
+    setPendingTravelAction(null);
     pendingTravelPoint.current = null;
   }, []);
 
@@ -414,7 +473,7 @@ export function MapContextMenu({
     return (
       <>
         <RoutingConsentDialog
-          open={pendingTravelMode !== null}
+          open={pendingTravelAction !== null}
           onCancel={cancelTravelTime}
           onConfirm={confirmTravelTime}
         />
@@ -432,15 +491,18 @@ export function MapContextMenu({
             formatViewshedRadius={formatViewshedRadius}
             onCopyCoords={copyCoords}
             onExplorePlace={explorePlace}
+            onExplainThisArea={explainThisArea}
             onCopyGeoJson={copyGeoJson}
             onCenterHere={centerHere}
             onZoomInHere={zoomInHere}
             onDirections={directionsHere}
             onBufferHere={bufferHere}
+            onBufferCustomHere={bufferCustomHere}
             onTravelTimeHere={travelTimeHere}
+            onTravelTimeCustomHere={travelTimeCustomHere}
             onViewshedHere={viewshedHere}
             onLineOfSightHere={lineOfSightHere}
-            onOpenBufferProcessing={() => setVectorToolOpen("buffer")}
+            onOpenBufferProcessing={bufferCustomHere}
             onViewInGoogleMaps={viewInGoogleMaps}
             onViewInGoogleEarth={viewInGoogleEarth}
           />
@@ -452,7 +514,7 @@ export function MapContextMenu({
   return (
     <>
       <RoutingConsentDialog
-        open={pendingTravelMode !== null}
+        open={pendingTravelAction !== null}
         onCancel={cancelTravelTime}
         onConfirm={confirmTravelTime}
       />
@@ -493,6 +555,10 @@ export function MapContextMenu({
               {t("mapContextMenu.whatsHere")}
             </DropdownMenuItem>
           ) : null}
+          <DropdownMenuItem onSelect={explainThisArea} className="gap-2">
+            <Sparkles className="h-4 w-4 shrink-0 text-muted-foreground" />
+            {t("mapContextMenu.explainThisArea")}
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={copyGeoJson} className="gap-2">
             <Braces className="h-4 w-4 shrink-0 text-muted-foreground" />
             {t("mapContextMenu.copyGeoJson")}
@@ -534,6 +600,10 @@ export function MapContextMenu({
                   {t("quickAnalysis.bufferHere", { distance: formatDistance(preset) })}
                 </DropdownMenuItem>
               ))}
+              <DropdownMenuItem onSelect={bufferCustomHere} className="gap-2">
+                <Circle className="h-4 w-4 shrink-0 text-muted-foreground" />
+                {t("quickAnalysis.bufferCustomHere")}
+              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => travelTimeHere("auto")} className="gap-2">
                 <Route className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -542,6 +612,10 @@ export function MapContextMenu({
               <DropdownMenuItem onSelect={() => travelTimeHere("pedestrian")} className="gap-2">
                 <Route className="h-4 w-4 shrink-0 text-muted-foreground" />
                 {t("quickAnalysis.walkTimeHere", { contours: QUICK_TRAVEL_CONTOURS_LABEL })}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={travelTimeCustomHere} className="gap-2">
+                <Route className="h-4 w-4 shrink-0 text-muted-foreground" />
+                {t("quickAnalysis.travelTimeCustomHere")}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               {VIEWSHED_RADII_METERS.map((radiusMeters) => (
@@ -557,6 +631,19 @@ export function MapContextMenu({
                   })}
                 </DropdownMenuItem>
               ))}
+              {/* Shared with the Line of Sight panel, which also edits the
+                refraction coefficient and Earth radius. Kept open on toggle
+                so the change is visible before picking a radius. */}
+              <DropdownMenuCheckboxItem
+                checked={viewshedCurvature}
+                indicator="box"
+                onCheckedChange={(checked) =>
+                  updateTerrainVisibility({ curvature: checked === true })
+                }
+                onSelect={(event) => event.preventDefault()}
+              >
+                {t("quickAnalysis.viewshedCurvature")}
+              </DropdownMenuCheckboxItem>
               {lineOfSightAvailable ? (
                 <DropdownMenuItem onSelect={lineOfSightHere} className="gap-2">
                   <Spline className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -570,9 +657,10 @@ export function MapContextMenu({
                 </DropdownMenuItem>
               ) : null}
               <DropdownMenuSeparator />
-              {/* Escape hatch when the presets aren't what was wanted: the full
-                dialog, preselected on the same tool. */}
-              <DropdownMenuItem onSelect={() => setVectorToolOpen("buffer")} className="gap-2">
+              {/* Escape hatch when the presets aren't what was wanted: loads
+                the clicked point as a layer and opens the Vector tools dialog
+                with it pre-selected and carried across tools (#3975). */}
+              <DropdownMenuItem onSelect={bufferCustomHere} className="gap-2">
                 <Sparkles className="h-4 w-4 shrink-0 text-muted-foreground" />
                 {t("quickAnalysis.openInProcessing")}
               </DropdownMenuItem>

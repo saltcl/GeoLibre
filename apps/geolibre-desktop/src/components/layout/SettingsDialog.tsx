@@ -1,7 +1,10 @@
 import {
-  overlayStoredPreferenceCredentials,
   changedPreferenceCredentials,
+  geocodingApiKeyAccount,
+  normalizeGeocodingProviderId,
+  overlayStoredPreferenceCredentials,
   useAppStore,
+  usesBuiltInGeocoderEndpoints,
   type MapProjection,
   type ProjectPreferences,
 } from "@geolibre/core";
@@ -33,16 +36,17 @@ import {
   DownloadCloud,
   FolderOpen,
   Languages,
+  LayoutPanelTop,
   Locate,
   MapPinned,
-  LayoutPanelTop,
+  Mountain,
   PackageCheck,
   Palette,
   Puzzle,
   Settings,
   SlidersHorizontal,
 } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import {
   EXPERIENCE_LEVELS,
@@ -53,14 +57,24 @@ import {
   type TouchUiMode,
   type UiProfileSettings,
 } from "../../hooks/useDesktopSettings";
+import { useDeploymentPolicyRevision } from "../../hooks/useDeploymentPolicy";
 import { useLanguage } from "../../hooks/useLanguage";
 import { BROWSER_PANEL_ID } from "../../hooks/useRegisterBrowserPanel";
 import { COMMENTS_PANEL_ID } from "../../hooks/useRegisterCommentsPanel";
 import { useRightPanelState } from "../../hooks/useRightPanels";
 import type { ThemeMode } from "../../hooks/useThemeMode";
+import { getDeploymentPolicyRevision } from "../../lib/deployment-env";
 import { isTauri } from "../../lib/is-tauri";
+import { isDesktopRuntime } from "../../lib/is-mobile";
 import { applyRightPanelVisibility } from "../../lib/persisted-right-panel";
 import { THEME_SCHEMES, type ThemeScheme } from "../../lib/theme-schemes";
+import {
+  getLastReconciledDeploymentPolicyRevision,
+  getUiProfilePolicyRevision,
+  isUiProfileReconcilePending,
+  subscribeUiProfilePolicyRevision,
+  subscribeUiProfileReconcilePending,
+} from "../../lib/ui-profile-reconcile";
 import { IS_MAS_BUILD } from "../../lib/build-flags";
 import { IS_STORE_BUILD } from "../../lib/updates";
 import { ensureStartupProjectSnapshot } from "../../lib/tauri-io";
@@ -72,10 +86,26 @@ import {
 } from "../../lib/ui-profile";
 import type { RuntimeEnv } from "../../lib/assistant/provider";
 import { loadOsEnvVars, readOsEnv } from "../../lib/assistant/os-env";
-import { normalizeS3DefaultLocation } from "../../lib/s3-connections";
 import {
-  projectCredentialsInKeychain,
+  normalizeS3DefaultLocation,
+  optedInAmbientS3EndpointOrigins,
+} from "../../lib/s3-connections";
+import { clearS3SignerCaches } from "../../lib/s3-signer";
+import {
+  listS3AmbientCustomEndpoints,
+  setS3AmbientCustomEndpointAllowed,
+} from "../../lib/tauri-s3-media";
+import {
+  SESSION_CREDENTIALS_CLEARED_EVENT,
+  credentialStorageLocation,
+  hasPendingCredential,
+  useCredentialStorageStatus,
+} from "../../lib/credential-store";
+import { notify } from "../../lib/notify";
+import {
+  projectCredentialsStoredLocally,
   rememberProjectCredentials,
+  useProjectCredentialStore,
 } from "../../lib/project-credentials";
 import { AiSection } from "./settings/AiSection";
 import { AppearanceSection, updateSavedThemeScheme } from "./settings/AppearanceSection";
@@ -88,7 +118,14 @@ import { LayoutSection } from "./settings/LayoutSection";
 import { GeoEditorSection } from "./settings/GeoEditorSection";
 import { MapSection } from "./settings/MapSection";
 import { StartupSection } from "./settings/StartupSection";
+import { TerrainAnalysisSection } from "./settings/TerrainAnalysisSection";
 import { UpdatesSection } from "./settings/UpdatesSection";
+import {
+  getSessionDemCogFile,
+  normalizeQuickAnalysisDemSettings,
+  setSessionDemCogFile,
+  validateQuickAnalysisDemSettings,
+} from "../../lib/quick-analysis-dem-settings";
 import {
   clonePreferences,
   cloneDesktopSettings,
@@ -108,47 +145,18 @@ import {
   discardStagedLocatorApprovals,
 } from "../../lib/geocoding-auth";
 
-export type SettingsSection =
-  | "language"
-  | "map"
-  | "geoEditor"
-  | "layout"
-  | "appearance"
-  | "interface"
-  | "geocoding"
-  | "ai"
-  | "environment"
-  | "cloudStorage"
-  | "updates"
-  | "startup";
+import {
+  enqueueAmbientEndpointReconcile,
+  OPEN_SETTINGS_EVENT,
+  openSettingsSection,
+  SECTION_GATE,
+  SECTION_ITEMS,
+  type SettingsFocusTarget,
+  type SettingsSection,
+} from "./settings/settings-sections";
 
-/** A field a deep-link can ask Settings to focus once the section renders. */
-export type SettingsFocusTarget =
-  | "shareToken"
-  | "cesiumToken"
-  | "mapboxToken"
-  | "arcgisKey"
-  | "accentColor";
-
-/** Window event letting any panel open Settings at a given section (no prop-drilling). */
-export const OPEN_SETTINGS_EVENT = "geolibre:open-settings";
-
-/**
- * Open the Settings dialog at `section` from anywhere in the app, optionally
- * focusing a specific field once that section renders (e.g. the Share dialog
- * deep-links into Environment Variables and focuses the share token input).
- */
-export function openSettingsSection(
-  section: SettingsSection,
-  options?: { focus?: SettingsFocusTarget },
-): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(
-    new CustomEvent(OPEN_SETTINGS_EVENT, {
-      detail: { section, focus: options?.focus },
-    }),
-  );
-}
+export { OPEN_SETTINGS_EVENT, openSettingsSection };
+export type { SettingsFocusTarget, SettingsSection };
 
 /** A plugin offered as a visibility toggle in the Interface section. */
 export type { ProfilePlugin };
@@ -170,52 +178,6 @@ interface SettingsDialogProps {
   renderTrigger?: boolean;
 }
 
-const SECTION_ITEMS: Array<{
-  id: SettingsSection;
-  labelKey: `settings.section.${SettingsSection}`;
-  icon: typeof MapPinned;
-}> = [
-  { id: "language", labelKey: "settings.section.language", icon: Languages },
-  { id: "map", labelKey: "settings.section.map", icon: MapPinned },
-  { id: "geoEditor", labelKey: "settings.section.geoEditor", icon: SlidersHorizontal },
-  { id: "layout", labelKey: "settings.section.layout", icon: LayoutPanelTop },
-  {
-    id: "appearance",
-    labelKey: "settings.section.appearance",
-    icon: Palette,
-  },
-  {
-    id: "interface",
-    labelKey: "settings.section.interface",
-    icon: SlidersHorizontal,
-  },
-  { id: "geocoding", labelKey: "settings.section.geocoding", icon: Locate },
-  { id: "ai", labelKey: "settings.section.ai", icon: Bot },
-  {
-    id: "environment",
-    labelKey: "settings.section.environment",
-    icon: Braces,
-  },
-  { id: "cloudStorage", labelKey: "settings.section.cloudStorage", icon: Cloud },
-  {
-    id: "updates",
-    labelKey: "settings.section.updates",
-    icon: DownloadCloud,
-  },
-  { id: "startup", labelKey: "settings.section.startup", icon: FolderOpen },
-];
-
-// The menu-item id that gates each Settings section, mirroring the dropdown.
-// Sections without an entry (Layout, Interface) always show so the profile UI
-// stays reachable.
-const SECTION_GATE: Partial<Record<SettingsSection, string>> = {
-  map: "settings.mapPreferences",
-  geoEditor: "settings.mapPreferences",
-  geocoding: "settings.geocoding",
-  environment: "settings.environment",
-  cloudStorage: "settings.cloudStorage",
-};
-
 export function SettingsDialog({
   buttonClassName,
   buttonSize = "sm",
@@ -234,6 +196,24 @@ export function SettingsDialog({
   const setPreferences = useAppStore((s) => s.setPreferences);
   const desktopSettings = useDesktopSettingsStore((s) => s.desktopSettings);
   const setDesktopSettings = useDesktopSettingsStore((s) => s.setDesktopSettings);
+  const deploymentPolicyRevision = useDeploymentPolicyRevision();
+  const uiProfilePolicyRevision = useSyncExternalStore(
+    subscribeUiProfilePolicyRevision,
+    getUiProfilePolicyRevision,
+    getUiProfilePolicyRevision,
+  );
+  const uiProfileReconcilePending = useSyncExternalStore(
+    subscribeUiProfileReconcilePending,
+    isUiProfileReconcilePending,
+    isUiProfileReconcilePending,
+  );
+  const lastReconciledDeploymentPolicyRevision = getLastReconciledDeploymentPolicyRevision();
+  const uiProfileEditingSuspended =
+    uiProfileReconcilePending ||
+    (lastReconciledDeploymentPolicyRevision !== null &&
+      lastReconciledDeploymentPolicyRevision !== deploymentPolicyRevision);
+  const syncedUiProfilePolicyRevisionRef = useRef<number>(getUiProfilePolicyRevision());
+  const syncedDeploymentPolicyRevisionRef = useRef<number>(getDeploymentPolicyRevision());
   // Visibility of the Settings dropdown items under the active UI profile. The
   // Language/Layout/Interface entries are always shown so the profile UI stays
   // reachable.
@@ -302,7 +282,15 @@ export function SettingsDialog({
     cloneDesktopSettings(desktopSettings, initialCredentialPreferences),
   );
   const seededCredentialPreferencesRef = useRef<ProjectPreferences>(initialCredentialPreferences);
+  // Raw inline geocoding keys from the project before overlaying device-stored
+  // credentials, so untouched stored keys are never promoted to inline overrides
+  // (even if another tab rotates or deletes the stored key while Settings is open).
+  const initialInlineGeocodingKeysRef = useRef<Readonly<Record<string, string>>>({
+    ...preferences.geocoding.apiKeys,
+  });
   const [error, setError] = useState<string | null>(null);
+  const [stagedDemCogFile, setStagedDemCogFile] = useState<File | null | undefined>(undefined);
+  const initialQuickAnalysisDemRef = useRef(desktopSettings.quickAnalysisDem);
   // Live map projection, captured when the dialog opens. The Globe projection
   // lets the map drift slightly past restricted bounds, so we warn users to
   // switch to Mercator before capturing the current view (see #505).
@@ -321,13 +309,28 @@ export function SettingsDialog({
   const [osEnv, setOsEnv] = useState<RuntimeEnv>(() => readOsEnv());
   useEffect(() => {
     let cancelled = false;
-    loadOsEnvVars().then((env) => {
+    void loadOsEnvVars().then((env) => {
       if (!cancelled) setOsEnv(env);
     });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // Keep the Interface draft aligned whenever policy reconciliation finishes
+  // writing a UI profile (synchronously or after an async admin-profile load)
+  // while the dialog is open, without resetting on unrelated settings writes.
+  useEffect(() => {
+    if (!open) return;
+    const storedUiProfile = useDesktopSettingsStore.getState().desktopSettings.uiProfile;
+    syncedUiProfilePolicyRevisionRef.current = uiProfilePolicyRevision;
+    syncedDeploymentPolicyRevisionRef.current =
+      getLastReconciledDeploymentPolicyRevision() ?? getDeploymentPolicyRevision();
+    setDraftDesktopSettings((prev) => ({
+      ...prev,
+      uiProfile: storedUiProfile,
+    }));
+  }, [open, uiProfilePolicyRevision]);
 
   // Seed the draft from the store only when the dialog opens. Depending on
   // preferences would reset in-progress edits if the store changed while the
@@ -346,19 +349,45 @@ export function SettingsDialog({
       setPendingFocus(null);
       return;
     }
-    const storePreferences = overlayStoredPreferenceCredentials(useAppStore.getState().preferences);
+    const rawPreferences = useAppStore.getState().preferences;
+    const storePreferences = overlayStoredPreferenceCredentials(rawPreferences);
     seededCredentialPreferencesRef.current = storePreferences;
+    initialInlineGeocodingKeysRef.current = { ...rawPreferences.geocoding.apiKeys };
+    syncedUiProfilePolicyRevisionRef.current = getUiProfilePolicyRevision();
+    syncedDeploymentPolicyRevisionRef.current = getDeploymentPolicyRevision();
     setDraftPreferences(clonePreferences(storePreferences));
-    setDraftDesktopSettings(
-      cloneDesktopSettings(useDesktopSettingsStore.getState().desktopSettings, storePreferences),
-    );
+    const currentDesktopSettings = useDesktopSettingsStore.getState().desktopSettings;
+    initialQuickAnalysisDemRef.current = currentDesktopSettings.quickAnalysisDem;
+    setDraftDesktopSettings(cloneDesktopSettings(currentDesktopSettings, storePreferences));
     // Show the profile list by default (do not auto-select a profile for editing).
     setEditingProfileId(null);
     setIsCreatingProfile(false);
     setRevealedValueIds(new Set());
+    setStagedDemCogFile(undefined);
     setError(null);
     setLiveProjection(mapControllerRef.current?.readProjection() ?? null);
   }, [open, mapControllerRef]);
+
+  // Clear or reseed open Settings drafts when session-only credentials expire
+  // on `pagehide`, so a bfcache restore with the dialog still open cannot
+  // restore cleared secrets on Save without re-entry.
+  useEffect(() => {
+    const onSessionCredentialsCleared = () => {
+      const rawPreferences = useAppStore.getState().preferences;
+      const storePreferences = overlayStoredPreferenceCredentials(rawPreferences);
+      seededCredentialPreferencesRef.current = storePreferences;
+      initialInlineGeocodingKeysRef.current = { ...rawPreferences.geocoding.apiKeys };
+      setDraftPreferences(clonePreferences(storePreferences));
+      const currentDesktopSettings = useDesktopSettingsStore.getState().desktopSettings;
+      setDraftDesktopSettings(cloneDesktopSettings(currentDesktopSettings, storePreferences));
+      setEditingProfileId(null);
+      setIsCreatingProfile(false);
+      setRevealedValueIds(new Set());
+    };
+    window.addEventListener(SESSION_CREDENTIALS_CLEARED_EVENT, onSessionCredentialsCleared);
+    return () =>
+      window.removeEventListener(SESSION_CREDENTIALS_CLEARED_EVENT, onSessionCredentialsCleared);
+  }, []);
 
   // Let other panels deep-link into a specific Settings section (e.g. the AI
   // Assistant onboarding card opens the AI Providers section to add credentials).
@@ -512,7 +541,21 @@ export function SettingsDialog({
     updateSavedUiProfile({ enabled: true, level: null });
   };
 
-  const saveSettings = () => {
+  const [savingSettings, setSavingSettings] = useState(false);
+  const saveSessionRef = useRef(0);
+
+  // Invalidate any in-flight async save whenever the dialog opens/closes so a
+  // slow allowlist IPC from a cancelled dialog or prior project can never
+  // overwrite the next project's preferences.
+  useEffect(() => {
+    saveSessionRef.current += 1;
+    setSavingSettings(false);
+  }, [open]);
+
+  const saveSettings = async () => {
+    if (savingSettings) return;
+    const sessionToken = ++saveSessionRef.current;
+    const initialProjectGeneration = useAppStore.getState().projectGeneration;
     const normalized = normalizePreferences(draftPreferences);
     const validationError = validateEnvironmentVariables(normalized.environmentVariables);
     if (validationError) {
@@ -525,33 +568,299 @@ export function SettingsDialog({
       return;
     }
 
-    if (projectCredentialsInKeychain()) {
-      // Before setPreferences: the cache update is synchronous, so a cleared
-      // value is gone before the runtime env re-projects. The store keeps the
-      // plaintext until a project save moves it out, so a failed keychain
-      // write never loses the value: that save falls back to the prompt.
-      void rememberProjectCredentials(
-        changedPreferenceCredentials(seededCredentialPreferencesRef.current, normalized),
+    const effectiveSessionCogFile =
+      stagedDemCogFile !== undefined ? stagedDemCogFile : getSessionDemCogFile();
+    const demDraftChanged =
+      stagedDemCogFile !== undefined ||
+      JSON.stringify(draftDesktopSettings.quickAnalysisDem) !==
+        JSON.stringify(initialQuickAnalysisDemRef.current);
+    // Validate DEM settings only when edited or when saving from Terrain / Analysis,
+    // so an expired browser-session local COG never blocks unrelated Settings saves
+    // or jumps into a section hidden by the active UI profile.
+    if (
+      isSectionVisible("terrainAnalysis") &&
+      (demDraftChanged || effectiveSection === "terrainAnalysis")
+    ) {
+      const demValidationError = validateQuickAnalysisDemSettings(
+        draftDesktopSettings.quickAnalysisDem,
+        { hasSessionCogFile: Boolean(effectiveSessionCogFile) },
       );
+      if (demValidationError) {
+        setError(t(`settings.terrainAnalysis.errors.${demValidationError}`));
+        setSection("terrainAnalysis");
+        return;
+      }
     }
-    setPreferences(normalized);
+
+    if (isTauri()) {
+      const savedConnections = useDesktopSettingsStore.getState().desktopSettings.s3Connections;
+      const previousOrigins = optedInAmbientS3EndpointOrigins(savedConnections);
+      const nextOrigins = optedInAmbientS3EndpointOrigins(draftDesktopSettings.s3Connections);
+      const isStaleSession = () =>
+        saveSessionRef.current !== sessionToken ||
+        useAppStore.getState().projectGeneration !== initialProjectGeneration;
+      setSavingSettings(true);
+      setError(null);
+      let abortedByStaleSession = false;
+      try {
+        abortedByStaleSession = await enqueueAmbientEndpointReconcile(async () => {
+          if (isStaleSession()) return true;
+          const addedOrigins: string[] = [];
+          const revokedOrigins: string[] = [];
+          let attemptedRevoke = false;
+          const rollbackMutations = async (): Promise<string[]> => {
+            const failedRollback: string[] = [];
+            for (const origin of addedOrigins) {
+              attemptedRevoke = true;
+              try {
+                await setS3AmbientCustomEndpointAllowed(origin, false);
+              } catch {
+                failedRollback.push(origin);
+              }
+            }
+            for (const origin of revokedOrigins) {
+              try {
+                await setS3AmbientCustomEndpointAllowed(origin, true);
+              } catch {
+                failedRollback.push(origin);
+              }
+            }
+            if (attemptedRevoke || revokedOrigins.length > 0) {
+              // Any attempted revocation (even one whose persistence write
+              // failed) may have evicted native `geolibre-s3://` handles in
+              // Rust; drop stale cached handles in the signer so the next read
+              // registers a fresh handle instead of hitting 403.
+              clearS3SignerCaches();
+            }
+            return failedRollback;
+          };
+          const rollbackForStaleSession = async (): Promise<true> => {
+            const failedRollback = await rollbackMutations();
+            if (failedRollback.length > 0) {
+              notify.warning(
+                t("settings.cloudStorage.ambientRollbackFailedNotice", {
+                  origins: failedRollback.join(", "),
+                }),
+                {
+                  durationMs: null,
+                  pinned: true,
+                  dedupeKey: "s3-ambient-rollback-failed",
+                },
+              );
+            }
+            return true;
+          };
+          try {
+            const currentlyAllowed = new Set(await listS3AmbientCustomEndpoints());
+            if (isStaleSession()) return true;
+            const toAdd = [...nextOrigins].filter((origin) => !currentlyAllowed.has(origin));
+            const toRevoke = [...new Set([...previousOrigins, ...currentlyAllowed])].filter(
+              (origin) => !nextOrigins.has(origin),
+            );
+            for (const origin of toAdd) {
+              if (isStaleSession()) {
+                return await rollbackForStaleSession();
+              }
+              await setS3AmbientCustomEndpointAllowed(origin, true);
+              addedOrigins.push(origin);
+            }
+            if (isStaleSession()) {
+              return await rollbackForStaleSession();
+            }
+            for (const origin of toRevoke) {
+              if (isStaleSession()) {
+                return await rollbackForStaleSession();
+              }
+              if (!currentlyAllowed.has(origin)) continue;
+              attemptedRevoke = true;
+              await setS3AmbientCustomEndpointAllowed(origin, false);
+              revokedOrigins.push(origin);
+            }
+            if (isStaleSession()) {
+              return await rollbackForStaleSession();
+            }
+            return false;
+          } catch (err) {
+            const failedRollback = await rollbackMutations();
+            if (failedRollback.length > 0) {
+              const baseMessage = err instanceof Error ? err.message : String(err);
+              throw new Error(
+                t("settings.cloudStorage.ambientRollbackFailed", {
+                  message: baseMessage,
+                  origins: failedRollback.join(", "),
+                }),
+              );
+            }
+            throw err;
+          }
+        });
+      } catch (err) {
+        if (saveSessionRef.current === sessionToken) {
+          setError(err instanceof Error ? err.message : String(err));
+          setSection("cloudStorage");
+          setSavingSettings(false);
+        }
+        return;
+      }
+      if (abortedByStaleSession || isStaleSession()) {
+        if (saveSessionRef.current === sessionToken) {
+          setSavingSettings(false);
+        }
+        return;
+      }
+      setSavingSettings(false);
+    }
+
+    let preferencesToCommit = normalized;
+    if (projectCredentialsStoredLocally()) {
+      const changes = changedPreferenceCredentials(
+        seededCredentialPreferencesRef.current,
+        normalized,
+      );
+      // Before setPreferences: the cache update is synchronous, so a cleared
+      // value is gone before the runtime env re-projects.
+      const saveProjectGeneration = useAppStore.getState().projectGeneration;
+      const persistPromise = rememberProjectCredentials(changes);
+      // Keep device-stored geocoding keys out of the project's inline `apiKeys`
+      // map so an unrelated Save cannot copy stored keys into a custom-endpoint
+      // project or turn a stale draft into an inline override after another tab
+      // rotates or deletes the stored key. Genuine file overrides, custom
+      // endpoint edits, failed writes, and in-flight native keychain writes stay
+      // inline until durable storage is confirmed.
+      const failedAccounts = useProjectCredentialStore.getState().failedAccounts;
+      const activeProviderId = normalizeGeocodingProviderId(normalized.geocoding.providerId);
+      const isKeychain = credentialStorageLocation() === "keychain";
+      const pendingNativeKeys: Array<{ providerId: string; account: string; key: string }> = [];
+      const inlineApiKeys: Record<string, string> = {};
+      for (const [providerId, key] of Object.entries(normalized.geocoding.apiKeys)) {
+        const account = geocodingApiKeyAccount(providerId);
+        const seededKey =
+          seededCredentialPreferencesRef.current.geocoding.apiKeys[providerId]?.trim() ?? "";
+        const wasInlineOverride = Boolean(
+          initialInlineGeocodingKeysRef.current[providerId]?.trim(),
+        );
+        const edited = key !== seededKey;
+        const customEndpoint =
+          providerId === activeProviderId &&
+          !usesBuiltInGeocoderEndpoints(normalized.geocoding, providerId);
+        if (customEndpoint) {
+          if (edited || wasInlineOverride) {
+            inlineApiKeys[providerId] = key;
+          }
+          continue;
+        }
+        if (!edited) {
+          if (wasInlineOverride) {
+            inlineApiKeys[providerId] = key;
+          }
+          continue;
+        }
+        if (isKeychain && changes[account]) {
+          inlineApiKeys[providerId] = key;
+          pendingNativeKeys.push({ providerId, account, key });
+          continue;
+        }
+        if (failedAccounts[account]) {
+          inlineApiKeys[providerId] = key;
+        }
+      }
+      preferencesToCommit = {
+        ...normalized,
+        geocoding: { ...normalized.geocoding, apiKeys: inlineApiKeys },
+      };
+      const showStorageWarning = () => {
+        const location = credentialStorageLocation();
+        if (location === "session") return;
+        if (location === "browser") {
+          notify.warning(t("settings.credentials.browserUnavailable"));
+        } else {
+          const storeError = useCredentialStorageStatus.getState().error;
+          notify.warning(
+            storeError
+              ? t("settings.credentials.unavailable", { error: storeError })
+              : t("settings.credentials.projectKeychainUnavailable"),
+          );
+        }
+      };
+      void persistPromise.then((stored) => {
+        if (pendingNativeKeys.length > 0) {
+          const latestFailed = useProjectCredentialStore.getState().failedAccounts;
+          const confirmed = pendingNativeKeys.filter(
+            ({ account }) => !latestFailed[account] && !hasPendingCredential(account),
+          );
+          if (confirmed.length > 0) {
+            useAppStore.setState((state) => {
+              if (state.projectGeneration !== saveProjectGeneration) return state;
+              const currentKeys = state.preferences.geocoding.apiKeys;
+              const currentActive = normalizeGeocodingProviderId(
+                state.preferences.geocoding.providerId,
+              );
+              let changed = false;
+              const nextKeys = { ...currentKeys };
+              for (const { providerId, key } of confirmed) {
+                const isCustom =
+                  providerId === currentActive &&
+                  !usesBuiltInGeocoderEndpoints(state.preferences.geocoding, providerId);
+                if (!isCustom && nextKeys[providerId] === key) {
+                  delete nextKeys[providerId];
+                  changed = true;
+                }
+              }
+              if (!changed) return state;
+              return {
+                preferences: {
+                  ...state.preferences,
+                  geocoding: { ...state.preferences.geocoding, apiKeys: nextKeys },
+                },
+              };
+            });
+          }
+        }
+        if (!stored) showStorageWarning();
+      }, showStorageWarning);
+    }
+    // Preserve live 3D terrain preferences managed by TerrainSettingsDialog /
+    // the map terrain control so opening Terrain settings from Settings ->
+    // Terrain / Analysis and then saving Settings never overwrites them with
+    // the stale snapshot taken when Settings opened.
+    const liveMapPreferences = useAppStore.getState().preferences.map;
+    setPreferences({
+      ...preferencesToCommit,
+      map: {
+        ...preferencesToCommit.map,
+        terrainEnabled: liveMapPreferences.terrainEnabled,
+        terrainExaggeration: liveMapPreferences.terrainExaggeration,
+        terrainSource: liveMapPreferences.terrainSource,
+        terrainFillOutside: liveMapPreferences.terrainFillOutside,
+        terrainIonAssetId: liveMapPreferences.terrainIonAssetId,
+      },
+    });
     commitLocatorPortalApprovals(normalized.geocoding.locators ?? []);
     // When a level preset is still active, recompute its hidden lists from the
     // current plugin registry at save time. The draft was snapshotted when the
     // dialog opened, so this picks up any external plugins that loaded since
     // (and keeps the result identical to applying the preset). A custom profile
     // (level === null) carries the user's explicit toggles through unchanged.
+    const liveUiProfile = useDesktopSettingsStore.getState().desktopSettings.uiProfile;
     const draftProfile = draftDesktopSettings.uiProfile;
+    // Never overwrite the live UI profile with a draft captured before an
+    // active or pending policy reconciliation has been synced into the dialog.
+    const uiProfileStale =
+      syncedUiProfilePolicyRevisionRef.current !== getUiProfilePolicyRevision() ||
+      syncedDeploymentPolicyRevisionRef.current !== getDeploymentPolicyRevision() ||
+      isUiProfileReconcilePending();
     const committedUiProfile =
-      draftProfile.level !== null
-        ? {
-            ...draftProfile,
-            ...presetHiddenSets(
-              draftProfile.level,
-              profilePlugins.map((plugin) => plugin.id),
-            ),
-          }
-        : draftProfile;
+      liveUiProfile.locked || uiProfileStale
+        ? liveUiProfile
+        : draftProfile.level !== null
+          ? {
+              ...draftProfile,
+              ...presetHiddenSets(
+                draftProfile.level,
+                profilePlugins.map((plugin) => plugin.id),
+              ),
+            }
+          : draftProfile;
     // Plugin sources are managed live in the Manage Plugins dialog; preserve the
     // current store values and only update the layout from this dialog.
     setDesktopSettings({
@@ -568,7 +877,11 @@ export function SettingsDialog({
       uiProfile: committedUiProfile,
       updates: draftDesktopSettings.updates,
       startup: draftDesktopSettings.startup,
+      quickAnalysisDem: normalizeQuickAnalysisDemSettings(draftDesktopSettings.quickAnalysisDem),
     });
+    if (stagedDemCogFile !== undefined) {
+      setSessionDemCogFile(stagedDemCogFile);
+    }
     // On Android the project behind the preference just saved is reachable only
     // until this process ends, so keep a copy the next launch can open
     // (GeoLibre#1948). A no-op on every other platform.
@@ -593,6 +906,8 @@ export function SettingsDialog({
     setError,
     revealedValueIds,
     toggleValueVisibility,
+    stagedDemCogFile,
+    setStagedDemCogFile,
   };
 
   const renderSectionButton = (item: (typeof SECTION_ITEMS)[number]) => {
@@ -671,6 +986,17 @@ export function SettingsDialog({
               >
                 <MapPinned className="me-2 h-3.5 w-3.5" />
                 {t("settings.menu.mapPreferences")}
+              </DropdownMenuItem>
+            )}
+            {showSettingsItem("settings.mapPreferences") && (
+              <DropdownMenuItem
+                onSelect={() => {
+                  setSection("terrainAnalysis");
+                  setOpen(true);
+                }}
+              >
+                <Mountain className="me-2 h-3.5 w-3.5" />
+                {t("settings.menu.terrainAnalysis")}
               </DropdownMenuItem>
             )}
             {showSettingsItem("settings.mapPreferences") && (
@@ -882,7 +1208,7 @@ export function SettingsDialog({
                       // "custom" lights up automatically when the user hand-edits
                       // an item, and is also directly selectable to keep the current
                       // configuration while switching into custom mode.
-                      disabled={desktopSettings.uiProfile.locked}
+                      disabled={desktopSettings.uiProfile.locked || uiProfileEditingSuspended}
                       onSelect={(event: Event) => event.preventDefault()}
                     >
                       {t(`settings.interface.level.${option}`)}
@@ -1009,6 +1335,9 @@ export function SettingsDialog({
                 {effectiveSection === "map" ? (
                   <MapSection mapControllerRef={mapControllerRef} liveProjection={liveProjection} />
                 ) : null}
+                {effectiveSection === "terrainAnalysis" ? (
+                  <TerrainAnalysisSection mapControllerRef={mapControllerRef} />
+                ) : null}
                 {effectiveSection === "geoEditor" ? <GeoEditorSection /> : null}
                 {effectiveSection === "layout" ? <LayoutSection /> : null}
                 {effectiveSection === "appearance" ? (
@@ -1019,7 +1348,10 @@ export function SettingsDialog({
                   />
                 ) : null}
                 {effectiveSection === "interface" ? (
-                  <InterfaceSection profilePlugins={profilePlugins} />
+                  <InterfaceSection
+                    profilePlugins={profilePlugins}
+                    reconciling={uiProfileEditingSuspended}
+                  />
                 ) : null}
                 {effectiveSection === "geocoding" ? <GeocodingSection /> : null}
                 {effectiveSection === "ai" ? (
@@ -1029,6 +1361,16 @@ export function SettingsDialog({
                     setEditingProfileId={setEditingProfileId}
                     isCreatingProfile={isCreatingProfile}
                     setIsCreatingProfile={setIsCreatingProfile}
+                    onOpenStartupSettings={
+                      isDesktopRuntime() && isSectionVisible("startup")
+                        ? () => {
+                            setEditingProfileId(null);
+                            setIsCreatingProfile(false);
+                            setSection("startup");
+                            setError(null);
+                          }
+                        : undefined
+                    }
                   />
                 ) : null}
                 {effectiveSection === "cloudStorage" ? <CloudStorageSettingsSection /> : null}
@@ -1065,7 +1407,7 @@ export function SettingsDialog({
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 {t("common.cancel")}
               </Button>
-              <Button type="button" onClick={saveSettings}>
+              <Button type="button" disabled={savingSettings} onClick={() => void saveSettings()}>
                 {t("settings.saveButton")}
               </Button>
             </div>

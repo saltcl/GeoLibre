@@ -1,11 +1,22 @@
 import { useAppStore } from "@geolibre/core";
 import { Button, Input } from "@geolibre/ui";
 import type { MapEngine } from "@geolibre/map";
-import { ChevronUp, MapPin, Send, Settings2, Users, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronUp,
+  Eye,
+  GitCompare,
+  MapPin,
+  Send,
+  Settings2,
+  Users,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RefObject } from "react";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
+import { resolvePresenterCameraSync } from "../../lib/collab-presence";
 import { CollaborationParticipantRow } from "./CollaborationParticipantRow";
 
 interface Announcement {
@@ -61,9 +72,21 @@ export function CollaborationStatusBadge({ api, mapControllerRef }: Collaboratio
   // Default to [] defensively: a relay that predates the chat protocol can send
   // a `welcome` without `chat`, and an undefined slice would crash this badge
   // (and, since it renders inside the map's error boundary, the whole map).
-  const chat = useAppStore((s) => s.collaboration.chat) ?? [];
+  const rawChat = useAppStore((s) => s.collaboration.chat);
+  const chat = useMemo(() => rawChat ?? [], [rawChat]);
   const isHost = role === "host";
+  const followingPresenterName = useAppStore((s) => {
+    if (!s.collaboration.followHost) return null;
+    const host = s.collaboration.participants.find((p) => p.role === "host");
+    const sync = resolvePresenterCameraSync(
+      host?.clientId ?? null,
+      s.collaboration.presence,
+      s.collaboration.clientId ?? "",
+    );
+    return sync ? sync.presenterName : null;
+  });
   const setCollaborateDialogOpen = useAppStore((s) => s.setCollaborateDialogOpen);
+  const featureConflicts = api.featureConflicts ?? [];
   // Shares the bottom-left corner with the MapLibre scale control and the
   // bounds-restriction badge, so lift the badge above whichever of those is
   // showing (see the positioning note below). The KnowledgeCardPanel also opens
@@ -319,6 +342,74 @@ export function CollaborationStatusBadge({ api, mapControllerRef }: Collaboratio
             ))}
           </ul>
 
+          {followingPresenterName && (
+            <div
+              className="flex items-center gap-1.5 border-t bg-primary/5 px-2.5 py-1 text-[11px] text-primary"
+              data-testid="collab-following-presenter"
+            >
+              <Eye className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {t("collaborate.followingPresenter", { name: followingPresenterName })}
+              </span>
+            </div>
+          )}
+
+          {api.lastPeerDiff?.hasChanges && (
+            <div className="space-y-1 border-t p-2 text-[11px]" data-testid="collab-peer-diff">
+              <div className="flex items-center justify-between gap-1 font-medium">
+                <span className="flex items-center gap-1">
+                  <GitCompare className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                  {t("collaborate.peerDiffHeading")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => api.clearPeerDiff?.()}
+                  className="rounded px-1 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  {t("collaborate.peerDiffDismiss")}
+                </button>
+              </div>
+              {api.lastPeerDiff.layers.length > 0 && (
+                <ul className="max-h-24 space-y-0.5 overflow-y-auto">
+                  {api.lastPeerDiff.layers.map((entry) => (
+                    <li key={entry.layerId} className="flex items-center justify-between gap-1">
+                      <span className="truncate">{entry.layerName}</span>
+                      <span className="shrink-0 rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">
+                        {entry.change === "modified" && entry.changedFields.length > 0
+                          ? entry.changedFields
+                              .slice(0, 2)
+                              .map((field) =>
+                                t(`collaborate.peerDiffField.${field}`, { defaultValue: field }),
+                              )
+                              .join(", ")
+                          : t(`collaborate.peerDiffChange.${entry.change}`, {
+                              defaultValue: entry.change,
+                            })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">
+                {api.lastPeerDiff.layerOrderChanged && (
+                  <span className="rounded bg-muted px-1">
+                    {t("collaborate.peerDiffOrderChanged")}
+                  </span>
+                )}
+                {api.lastPeerDiff.basemapChanged && (
+                  <span className="rounded bg-muted px-1">
+                    {t("collaborate.peerDiffBasemapChanged")}
+                  </span>
+                )}
+                {api.lastPeerDiff.viewChanged && (
+                  <span className="rounded bg-muted px-1">
+                    {t("collaborate.peerDiffViewChanged")}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Chat drawer (#754, Part 4): a lightweight text channel with an
               optional attached map coordinate that recenters on click. */}
           <div className="flex flex-col border-t">
@@ -428,6 +519,30 @@ export function CollaborationStatusBadge({ api, mapControllerRef }: Collaboratio
             </Button>
           </div>
         </div>
+      )}
+
+      {/* Non-blocking conflict banner surfaced above the status pill whenever
+          concurrent feature edits require explicit resolution (#4184). */}
+      {featureConflicts.length > 0 && (
+        <button
+          type="button"
+          data-testid="collab-conflicts-banner"
+          onClick={() => api.setConflictsDialogOpen?.(true)}
+          className="pointer-events-auto flex items-center justify-between gap-2 rounded-md border border-amber-500/60 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-950 shadow-sm backdrop-blur transition hover:bg-amber-500/25 dark:text-amber-100"
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            <AlertTriangle
+              className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+              aria-hidden="true"
+            />
+            <span className="truncate">
+              {t("collaborate.conflictsBanner", { count: featureConflicts.length })}
+            </span>
+          </span>
+          <span className="shrink-0 underline underline-offset-2">
+            {t("collaborate.conflictsReview")}
+          </span>
+        </button>
       )}
 
       {/* Collapsed pill, always visible while the session is live. */}

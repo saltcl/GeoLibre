@@ -1,17 +1,21 @@
 import { isProcessingParameterVisible } from "../../lib/processing-parameter-visibility";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { useAppCapability, useAppStore, useLayersWhen } from "@geolibre/core";
 import type { GeoLibreLayer } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
 import {
+  MAX_CLIENT_RASTER_BYTES,
   RASTER_TOOLS,
   getRasterTool,
   fetchRasterStatus,
   fetchConversionJob,
   runRasterTool,
   readRasterData,
-  runRasterToolClientAsync,
+  runRasterToolInBackground,
+  supportsStripStreamedRaster,
   rasterToolTakesVectorInput,
+  type ClientToolProgress,
   type RasterData,
   convertRasterDataToCog,
   exceedsBrowserCogConversionLimit,
@@ -81,6 +85,8 @@ import {
   type ClientRasterInputEntry,
 } from "../../lib/client-raster-inputs";
 import { RasterParameterField } from "./RasterParameterField";
+import { readLimitedBody, ResponseLimitError } from "../../lib/bounded-response";
+import { localFileSizeBytes } from "../../lib/file-io/local-fs";
 import { canExportRasterLayer, rasterExportUrl } from "../../lib/raster-export";
 import { fetchableUrl } from "../../lib/url-utils";
 import {
@@ -195,6 +201,10 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
   // Incremented whenever inputs change or the form resets so an in-flight
   // client run cannot write stale result/log/map output after input edits.
   const clientRunIdRef = useRef(0);
+  // The in-flight client run's controller: aborting it terminates the raster
+  // tool worker. Every run-id bump above aborts it too, and Cancel aborts it
+  // without bumping the id.
+  const clientAbortRef = useRef<AbortController | null>(null);
   // Per-letter pick sequence tokens so a superseded secondary file read cannot
   // overwrite a newer selection or a Clear action.
   const secondaryPickTokensRef = useRef<Record<string, number>>({});
@@ -220,6 +230,14 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
   >({});
   const [clientLog, setClientLog] = useState<string[]>([]);
   const [clientRunning, setClientRunning] = useState(false);
+  // True from the start of a client run until its compute returns. Cancel is
+  // offered for this whole window; progress reports the sun positions of a
+  // long compute.
+  const [clientCancellable, setClientCancellable] = useState(false);
+  const [clientProgress, setClientProgress] = useState<ClientToolProgress | null>(null);
+  // False while the inputs are still being read and decoded on this thread,
+  // true once the compute has been handed to the worker.
+  const [clientComputing, setClientComputing] = useState(false);
   // True while fetching a picked layer's bytes for the client engine.
   const [resolvingLayer, setResolvingLayer] = useState(false);
   const [clientResult, setClientResult] = useState<{
@@ -257,7 +275,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       setRuntimeAvailable(false);
       setRuntimeMessage(err instanceof Error ? err.message : t("toolbar.rasterTool.errorConnect"));
     }
-  }, [desktopServer, processingCap.granted, sidecarCap.granted, t]);
+  }, [desktopServer, t]);
 
   // Reset per-tool state whenever the dialog opens or the selected tool changes.
   // Also reset the engine here (not only on tool change) so reopening the dialog
@@ -266,6 +284,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
   useEffect(() => {
     formSessionRef.current += 1;
     clientRunIdRef.current += 1;
+    clientAbortRef.current?.abort();
     primaryPickTokenRef.current += 1;
     layerFetchAbortRef.current?.abort();
     setResolvingLayer(false);
@@ -313,12 +332,12 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
     setProcessingRerun(null);
   }, [open, rerun, tool, setProcessingRerun, t]);
 
-  // Probe the runtime only when the dialog opens, not on every tool switch
-  // (each probe spawns a sidecar subprocess import check).
+  // Probe the runtime only when the dialog opens or capability grants change,
+  // not on every tool switch (each probe spawns a sidecar subprocess import check).
   useEffect(() => {
     if (!open) return;
     void checkRuntime();
-  }, [open, checkRuntime]);
+  }, [open, checkRuntime, processingCap.granted, sidecarCap.granted]);
 
   // Poll the sidecar job until it settles (shared conversion job store).
   useEffect(() => {
@@ -345,7 +364,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [job]);
+  }, [job, t]);
 
   // Record a History entry once a sidecar job reaches a terminal status
   // (#1292). `finish` is idempotent, so re-renders with the same job are no-ops.
@@ -374,6 +393,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
     const token = `${kind}:${key}`;
     secondaryPickTokensRef.current[token] = (secondaryPickTokensRef.current[token] ?? 0) + 1;
     clientRunIdRef.current += 1;
+    clientAbortRef.current?.abort();
     setClientRunning(false);
     if (kind === "raster") setClientAdditionalInputs((prev) => omitClientSecondaryInput(prev, key));
     else setClientVectorInputs((prev) => omitClientSecondaryInput(prev, key));
@@ -421,7 +441,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
                 ? ".tif,.tiff,image/tiff"
                 : ".geojson,.json,application/geo+json,application/json",
             readBinary: true,
-            maxBytes: kind === "vector" ? MAX_CLIENT_VECTOR_BYTES : undefined,
+            maxBytes: kind === "vector" ? MAX_CLIENT_VECTOR_BYTES : MAX_CLIENT_RASTER_BYTES,
           });
           if (
             session !== formSessionRef.current ||
@@ -431,6 +451,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
             return;
           }
           clientRunIdRef.current += 1;
+          clientAbortRef.current?.abort();
           setClientRunning(false);
           setError(null);
           setClientResult(null);
@@ -447,9 +468,13 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           }
           setError(
             err instanceof FileTooLargeError
-              ? t("toolbar.rasterTool.vectorMemoryLimit", {
-                  limit: MAX_CLIENT_VECTOR_BYTES / 1024 ** 2,
-                })
+              ? kind === "vector"
+                ? t("toolbar.rasterTool.vectorMemoryLimit", {
+                    limit: MAX_CLIENT_VECTOR_BYTES / 1024 ** 2,
+                  })
+                : t("toolbar.rasterTool.rasterMemoryLimit", {
+                    limit: MAX_CLIENT_RASTER_BYTES / 1024 ** 2,
+                  })
               : err instanceof Error
                 ? err.message
                 : t("toolbar.rasterTool.layerLoadError"),
@@ -528,11 +553,12 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           ? ".geojson,.json,application/geo+json,application/json"
           : ".tif,.tiff,image/tiff",
         readBinary: true,
-        maxBytes: vectorPrimaryInput ? MAX_CLIENT_VECTOR_BYTES : undefined,
+        maxBytes: vectorPrimaryInput ? MAX_CLIENT_VECTOR_BYTES : MAX_CLIENT_RASTER_BYTES,
       });
       if (stale()) return;
       if (picked?.data) {
         clientRunIdRef.current += 1;
+        clientAbortRef.current?.abort();
         setClientRunning(false);
         setClientInput({ name: picked.path, bytes: picked.data });
         // Drop any prior run's result/log so the Download button can't offer a
@@ -544,9 +570,13 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       if (!stale())
         setError(
           err instanceof FileTooLargeError
-            ? t("toolbar.rasterTool.vectorMemoryLimit", {
-                limit: MAX_CLIENT_VECTOR_BYTES / 1024 ** 2,
-              })
+            ? vectorPrimaryInput
+              ? t("toolbar.rasterTool.vectorMemoryLimit", {
+                  limit: MAX_CLIENT_VECTOR_BYTES / 1024 ** 2,
+                })
+              : t("toolbar.rasterTool.rasterMemoryLimit", {
+                  limit: MAX_CLIENT_RASTER_BYTES / 1024 ** 2,
+                })
             : err instanceof Error
               ? err.message
               : t("toolbar.rasterTool.layerLoadError"),
@@ -602,18 +632,35 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       layerFetchAbortRef.current = controller;
       setResolvingLayer(true);
       try {
+        const localFilePath = layer.metadata.localFilePath;
+        if (typeof localFilePath === "string" && localFilePath.trim()) {
+          const fileSize = await localFileSizeBytes(localFilePath);
+          if (fileSize !== undefined && fileSize > MAX_CLIENT_RASTER_BYTES) {
+            throw new ResponseLimitError(MAX_CLIENT_RASTER_BYTES);
+          }
+        }
         const response = await fetch(url, { signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const bytes = await response.arrayBuffer();
+        const limited = await readLimitedBody(response, MAX_CLIENT_RASTER_BYTES);
+        const bytes = limited.buffer;
         if (controller.signal.aborted || stale()) return;
         clientRunIdRef.current += 1;
+        clientAbortRef.current?.abort();
         setClientRunning(false);
         setClientInput({ name: layer.name, bytes });
         setClientResult(null);
         setClientLog([]);
       } catch (err) {
         if (controller.signal.aborted || stale()) return;
-        setError(err instanceof Error ? err.message : t("toolbar.rasterTool.layerLoadError"));
+        setError(
+          err instanceof ResponseLimitError
+            ? t("toolbar.rasterTool.rasterMemoryLimit", {
+                limit: MAX_CLIENT_RASTER_BYTES / 1024 ** 2,
+              })
+            : err instanceof Error
+              ? err.message
+              : t("toolbar.rasterTool.layerLoadError"),
+        );
       } finally {
         if (!controller.signal.aborted && !stale()) setResolvingLayer(false);
       }
@@ -627,6 +674,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       formSessionRef.current += 1;
       primaryPickTokenRef.current += 1;
       clientRunIdRef.current += 1;
+      clientAbortRef.current?.abort();
       layerFetchAbortRef.current?.abort();
     },
     [],
@@ -653,13 +701,17 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       return;
     }
     // The Spectral Index tool compiles to a band-math expression the sidecar's
-    // `raster-calc` script evaluates, so inject it into the request params.
+    // `raster-calc` script evaluates, so inject it into the request params,
+    // with the zero-fill mask when a reflectance conversion is set. The flag
+    // is left out otherwise, so a default request is unchanged.
     let sidecarParams = params;
     if (tool.id === "spectral-index") {
       try {
+        const built = buildSpectralIndexExpression(params);
         sidecarParams = {
           ...params,
-          expression: buildSpectralIndexExpression(params).expression,
+          expression: built.expression,
+          ...(built.maskZeroFill ? { mask_zero_fill: true } : {}),
         };
       } catch (err) {
         setError(err instanceof Error ? err.message : t("toolbar.rasterTool.invalidSpectralIndex"));
@@ -710,7 +762,9 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       setError(
         t(
           vectorPrimaryInput
-            ? "toolbar.rasterTool.chooseInputPoints"
+            ? tool.id === "interpolate"
+              ? "toolbar.rasterTool.chooseInputPoints"
+              : "toolbar.rasterTool.chooseInputGeoJson"
             : "toolbar.rasterTool.chooseInputRaster",
         ),
       );
@@ -723,7 +777,13 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
     }
     const runId = ++clientRunIdRef.current;
     const isStale = () => clientRunIdRef.current !== runId;
+    clientAbortRef.current?.abort();
+    const controller = new AbortController();
+    clientAbortRef.current = controller;
     setClientRunning(true);
+    setClientCancellable(true);
+    setClientProgress(null);
+    setClientComputing(false);
     setClientLog([t("toolbar.rasterTool.runningInBrowser", { tool: tool.name })]);
     const tracker = beginProcessingRun(
       {
@@ -743,16 +803,36 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
         }
         return value;
       };
+      // A file picked for a parameter that is now hidden (a reference surface
+      // after switching back to a plane) is neither read nor counted against
+      // the memory budget.
+      const visibleInputs = <T,>(entries: Record<string, T>): Record<string, T> =>
+        Object.fromEntries(
+          Object.entries(entries).filter(([key]) => {
+            const param = tool.parameters.find((p) => clientInputForParam(p)?.key === key);
+            return !param || isParamVisible(param);
+          }),
+        );
       const vectors: Record<string, unknown> = {};
-      for (const [key, entry] of Object.entries(clientVectorInputs)) {
+      for (const [key, entry] of Object.entries(visibleInputs(clientVectorInputs))) {
         vectors[key] = parseVector(entry);
       }
+      const visibleAdditionalInputs = visibleInputs(clientAdditionalInputs);
+      const hasVisibleAdditionalInputs = Object.keys(visibleAdditionalInputs).length > 0;
+      const useStripStreaming =
+        !vectorPrimaryInput && supportsStripStreamedRaster(tool.id, hasVisibleAdditionalInputs);
       let raster: RasterData | undefined;
+      let primaryBytes: ArrayBuffer | undefined;
       if (vectorPrimaryInput) {
         vectors.input = parseVector(clientInput);
+      } else if (useStripStreaming) {
+        // Clone the raw GeoTIFF bytes before passing to the worker so buffer
+        // transfer does not detach `clientInput.bytes` across re-runs.
+        primaryBytes = clientInput.bytes.slice(0);
       } else {
         raster = await readRasterData(clientInput.bytes);
         if (isStale()) return;
+        controller.signal.throwIfAborted();
         const loaded = raster;
         setClientLog((prev) => [
           ...prev,
@@ -763,27 +843,11 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           }),
         ]);
       }
-      // Compute is a synchronous pixel loop (millions of iterations for a large
-      // DEM). Yield once so React paints the "running" spinner before the main
-      // thread blocks; a Web Worker would be the full fix for very large rasters.
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (isStale()) return;
-      const pixelCount = raster ? raster.width * raster.height : 0;
-      if (pixelCount > 2_000_000) {
-        setClientLog((prev) => [
-          ...prev,
-          t("toolbar.rasterTool.largeRasterWarning", {
-            mp: (pixelCount / 1_000_000).toFixed(1),
-          }),
-        ]);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        if (isStale()) return;
-      }
       // The primary is already decoded under readRasterData's size guard.
       // Check its footprint together with output and secondary estimates
       // before decoding the secondary files.
       const additionalInputs = raster
-        ? await loadClientAdditionalRasters(raster, clientAdditionalInputs, {
+        ? await loadClientAdditionalRasters(raster, visibleAdditionalInputs, {
             outputBands: clientRasterOutputBands(tool.id, raster.bands.length),
             expression:
               tool.id === "raster-calc" && typeof params.expression === "string"
@@ -792,12 +856,27 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           })
         : undefined;
       if (isStale()) return;
-      const run = await runRasterToolClientAsync(
+      controller.signal.throwIfAborted();
+      // The compute runs on a Web Worker (#3701), so the dialog and the map
+      // stay responsive and Cancel can terminate it. The decoded rasters (or
+      // copied primaryBytes for strip-streamed tools) are transferred to the
+      // worker.
+      setClientComputing(true);
+      const run = await runRasterToolInBackground(
         tool.id,
-        { raster, rasters: additionalInputs, vectors },
+        { raster, primaryBytes, rasters: additionalInputs, vectors },
         params,
+        {
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (!isStale()) setClientProgress(progress);
+          },
+        },
       );
       if (isStale()) return;
+      setClientCancellable(false);
+      setClientProgress(null);
+      setClientComputing(false);
       // Tool-specific log lines (a transition matrix, flood pixel counts, ...).
       setClientLog((prev) => [
         ...prev,
@@ -813,7 +892,8 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           kind: "vector",
         });
         if (run.wgs84) {
-          addGeoJsonLayer(outName.replace(/\.(geo)?json$/i, ""), run.wgs84);
+          const vectorId = addGeoJsonLayer(outName.replace(/\.(geo)?json$/i, ""), run.wgs84);
+          markLayerAsProcessingOutput(vectorId);
           setClientLog((prev) => [...prev, t("toolbar.rasterTool.addedToMap", { name: outName })]);
           tracker.addOutputLayer(outName);
         }
@@ -843,7 +923,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
           nanNodata: true,
         });
         if (isStale()) return;
-        await addRasterToMap(
+        const rasterId = await addRasterToMap(
           app,
           // TypeScript widens wasm byte buffers to ArrayBufferLike, which is
           // not directly assignable to BlobPart's ArrayBufferView.
@@ -854,6 +934,9 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
             name: outName.replace(/\.tiff?$/i, ""),
           },
         );
+        // Mark the added layer before the stale guard so an output left on the
+        // map after switching tools still shows the unsaved indicator.
+        markLayerAsProcessingOutput(rasterId);
         if (isStale()) return;
         setClientLog((prev) => [...prev, t("toolbar.rasterTool.addedToMap", { name: outName })]);
         tracker.addOutputLayer(outName);
@@ -874,6 +957,12 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       tracker.finish("success");
     } catch (err) {
       if (isStale()) return;
+      if (controller.signal.aborted) {
+        const message = t("toolbar.rasterTool.cancelled");
+        tracker.finish("error", message);
+        setClientLog((prev) => [...prev, message]);
+        return;
+      }
       const message =
         err instanceof ClientRasterInputError && err.code === "VECTOR_TOO_LARGE"
           ? t("toolbar.rasterTool.vectorMemoryLimit", {
@@ -888,10 +977,14 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       setError(message);
       setClientLog((prev) => [...prev, message]);
     } finally {
+      if (clientAbortRef.current === controller) clientAbortRef.current = null;
       if (isStale()) {
         tracker.finish("error", "Superseded by an input change.");
       } else {
         setClientRunning(false);
+        setClientCancellable(false);
+        setClientProgress(null);
+        setClientComputing(false);
       }
     }
   }, [
@@ -902,6 +995,7 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
     clientVectorInputs,
     vectorPrimaryInput,
     validateParams,
+    isParamVisible,
     mapControllerRef,
     addGeoJsonLayer,
     t,
@@ -940,6 +1034,19 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
   }, [clientResult, tool, t]);
 
   const running = Boolean(job && RUNNING_JOB_STATUSES.has(job.status)) || clientRunning;
+  // One caption for the client progress line and its bar's accessible name.
+  const clientProgressCaption = clientProgress
+    ? clientProgress.stage === "strips"
+      ? `${t("toolbar.rasterTool.computingInBackground")} (${
+          clientProgress.done
+        }/${clientProgress.total})`
+      : t("toolbar.rasterTool.progressSunPositions", {
+          done: clientProgress.done,
+          total: clientProgress.total,
+        })
+    : clientComputing
+      ? t("toolbar.rasterTool.computingInBackground")
+      : t("toolbar.rasterTool.readingInputs");
 
   return (
     <Dialog
@@ -1206,7 +1313,51 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
                 )}
                 Run
               </Button>
+              {engine === "client" && clientRunning && clientCancellable && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="ms-2"
+                  onClick={() => clientAbortRef.current?.abort()}
+                >
+                  {t("common.cancel")}
+                </Button>
+              )}
             </div>
+
+            {/* Client compute progress: it runs on a worker (#3701), so this
+                bar keeps moving and the map stays usable. Determinate when the
+                tool reports steps (the Building shadows sun positions). */}
+            {engine === "client" && clientRunning && clientCancellable && (
+              <div className="grid gap-1.5" data-testid="raster-tool-progress">
+                <p className="text-xs text-muted-foreground">{clientProgressCaption}</p>
+                <div
+                  className="h-1.5 overflow-hidden rounded-full bg-muted"
+                  role="progressbar"
+                  aria-label={clientProgressCaption}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={
+                    clientProgress
+                      ? Math.round((100 * clientProgress.done) / Math.max(clientProgress.total, 1))
+                      : undefined
+                  }
+                >
+                  {clientProgress ? (
+                    <div
+                      className="h-full bg-primary transition-all"
+                      style={{
+                        width: `${
+                          (100 * clientProgress.done) / Math.max(clientProgress.total, 1)
+                        }%`,
+                      }}
+                    />
+                  ) : (
+                    <div className="h-full w-full animate-pulse bg-primary/60" />
+                  )}
+                </div>
+              </div>
+            )}
 
             {error && (
               <p className="flex items-center gap-2 text-sm text-destructive">

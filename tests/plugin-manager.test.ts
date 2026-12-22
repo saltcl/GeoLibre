@@ -16,6 +16,11 @@ import {
   getFloatingPanel,
   registerFloatingPanel,
 } from "../packages/plugins/src/floating-panel-registry";
+import {
+  ensureSharedDeckOverlay,
+  setPluginDeckLayers,
+  setSharedDeckLayers,
+} from "../packages/plugins/src/plugins/shared-deck-overlay";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../packages/plugins/src/types";
 
 /** The panel a plugin hands to `registerRightPanel`. */
@@ -33,6 +38,81 @@ function testPlugin(patch: Partial<GeoLibrePlugin> = {}): GeoLibrePlugin {
     ...patch,
   };
 }
+
+describe("PluginManager map protocol ownership", () => {
+  const load = async () => ({ data: new ArrayBuffer(0) });
+
+  it("releases surviving protocols and rejects registration from stale scopes", () => {
+    const manager = new PluginManager();
+    const released: string[] = [];
+    const host = {
+      registerMapProtocol: (scheme: string) => () => released.push(scheme),
+    } as unknown as GeoLibreAppAPI;
+    let scoped!: GeoLibreAppAPI;
+    let dispose!: () => void;
+    manager.register(
+      testPlugin({
+        activate: (api) => {
+          if (!api.registerMapProtocol) throw new Error("Missing protocol registration");
+          scoped = api;
+          dispose = api.registerMapProtocol("manual", load);
+          api.registerMapProtocol("automatic", load);
+        },
+      }),
+    );
+    assert.equal(manager.activate("url-loader", host), true);
+    dispose();
+    dispose();
+    manager.deactivate("url-loader", host);
+    assert.deepEqual(released, ["manual", "automatic"]);
+    assert.throws(() => scoped.registerMapProtocol?.("stale", load), /active plugin/);
+  });
+
+  it("releases protocols when a plugin declines activation", () => {
+    const manager = new PluginManager();
+    let released = false;
+    const host = {
+      registerMapProtocol: () => () => {
+        released = true;
+      },
+    } as unknown as GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        activate: (api) => {
+          api.registerMapProtocol?.("failed", load);
+          return false;
+        },
+      }),
+    );
+    assert.equal(manager.activate("url-loader", host), false);
+    assert.equal(released, true);
+  });
+
+  it("lets a plugin that stays active through a renderer swap keep registering", () => {
+    const manager = new PluginManager();
+    let renderer = "maplibre";
+    const host = {
+      getMapRenderer: () => renderer,
+      registerMapProtocol: () => () => undefined,
+    } as unknown as GeoLibreAppAPI;
+    let scoped!: GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        sessionScoped: true,
+        engines: ["maplibre", "cesium"],
+        activate: (api) => {
+          scoped = api;
+        },
+      }),
+    );
+    manager.restoreProjectState(null, host);
+    assert.equal(manager.activate("url-loader", host), true);
+    renderer = "cesium";
+    manager.restoreProjectState(null, host);
+    assert.equal(manager.isActive("url-loader"), true);
+    assert.doesNotThrow(() => scoped.registerMapProtocol?.("after-swap", load));
+  });
+});
 
 describe("PluginManager exclusive groups", () => {
   it("deactivates the active sibling before activating another group member", () => {
@@ -106,6 +186,53 @@ describe("PluginManager exclusive groups", () => {
       assert.equal(manager.isActive("working"), true);
       assert.equal(manager.isActive("failing"), false);
       assert.equal(siblingActivations, 2);
+    }
+  });
+
+  it("isolates synchronous displaced-sibling restore failures and allows activation retry", async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      const manager = new PluginManager();
+      let siblingCalls = 0;
+      let targetAttempts = 0;
+      manager.register(
+        testPlugin({
+          id: "sibling",
+          exclusiveGroup: "viewer",
+          activate: () => {
+            siblingCalls += 1;
+            if (siblingCalls === 2) throw new Error("restore boom");
+          },
+        }),
+      );
+      manager.register(
+        testPlugin({
+          id: "target",
+          exclusiveGroup: "viewer",
+          activate: () => {
+            targetAttempts += 1;
+            if (targetAttempts === 1) return Promise.reject(new Error("mount boom"));
+            return Promise.resolve(true);
+          },
+        }),
+      );
+
+      manager.activate("sibling", app);
+      manager.toggle("target", app);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(manager.isActive("target"), false);
+      assert.equal(manager.isActive("sibling"), false);
+      assert.deepEqual(rejections, []);
+
+      // A later activation retries instead of returning a stale rejected promise.
+      assert.equal(await manager.activate("target", app), true);
+      assert.equal(manager.isActive("target"), true);
+      assert.equal(targetAttempts, 2);
+    } finally {
+      process.off("unhandledRejection", onRejection);
     }
   });
 
@@ -1990,5 +2117,96 @@ describe("PluginManager restore onto a replaced map", () => {
       __resetRightPanelRegistryForTests();
       __resetFloatingPanelRegistryForTests();
     }
+  });
+});
+
+describe("PluginManager before-activate listeners", () => {
+  it("runs them for a plugin a project restore activates, as for an interactive activation", () => {
+    // The host loads a plugin's lazy stylesheet from this hook. A project
+    // opened on an engine whose map is ready at once (the globe) activates its
+    // plugins through the restore path, which used to skip it and left the
+    // plugin's panel unstyled.
+    const manager = new PluginManager();
+    const order: string[] = [];
+    manager.onBeforeActivate((id) => order.push(`before:${id}`));
+    for (const id of ["restored", "clicked"]) {
+      manager.register(testPlugin({ id, activate: () => void order.push(`activate:${id}`) }));
+    }
+    manager.restoreProjectState(
+      { manifestUrls: [], activePluginIds: ["restored"], mapControlPositions: {}, settings: {} },
+      app,
+    );
+    manager.activate("clicked", app);
+    assert.deepEqual(order, [
+      "before:restored",
+      "activate:restored",
+      "before:clicked",
+      "activate:clicked",
+    ]);
+  });
+});
+
+describe("PluginManager setDeckLayers scoping", () => {
+  type Props = { layers?: Array<{ id: string }> };
+  class FakeOverlay {
+    static current: FakeOverlay | undefined;
+    props: Props = {};
+    constructor() {
+      FakeOverlay.current = this;
+    }
+    setProps(props: Props) {
+      this.props = { ...this.props, ...props };
+    }
+  }
+  // The host's setDeckLayers takes the owner id the manager's scope injects.
+  const mockApp = {
+    getDeckGL: () => Promise.resolve({ mapbox: { MapboxOverlay: FakeOverlay } }),
+    getMap: () => ({}),
+    addMapControl: () => true,
+    removeMapControl: () => undefined,
+    setDeckLayers: (layers: never, ownerPluginId?: string) => {
+      if (ownerPluginId) setPluginDeckLayers(mockApp, ownerPluginId, layers);
+    },
+  } as unknown as GeoLibreAppAPI;
+  const layer = (id: string) => ({ id }) as never;
+  const drawn = () => FakeOverlay.current?.props.layers?.map((l) => l.id);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("scopes plugin layers by id and clears them on deactivate", async () => {
+    await ensureSharedDeckOverlay(mockApp);
+    // Keep the overlay mounted so layer changes are observable.
+    setSharedDeckLayers("deckviz", [layer("host")]);
+    const manager = new PluginManager();
+    const apis: Record<string, GeoLibreAppAPI> = {};
+    for (const id of ["deck-a", "deck-b"]) {
+      manager.register(testPlugin({ id, activate: (api) => void (apis[id] = api) }));
+      manager.activate(id, mockApp);
+    }
+    apis["deck-a"].setDeckLayers?.([layer("a1")]);
+    apis["deck-b"].setDeckLayers?.([layer("b1")]);
+    await settle();
+    assert.deepEqual(drawn(), ["host", "a1", "b1"]);
+
+    apis["deck-a"].setDeckLayers?.([layer("a2")]);
+    assert.deepEqual(drawn(), ["host", "a2", "b1"], "a plugin replaces only its own layers");
+
+    manager.deactivate("deck-a", mockApp);
+    assert.deepEqual(drawn(), ["host", "b1"], "deactivation clears the plugin's layers");
+
+    // A late call from the deactivated plugin (a timer, a pending promise) is ignored.
+    apis["deck-a"].setDeckLayers?.([layer("late")]);
+    assert.deepEqual(drawn(), ["host", "b1"]);
+
+    manager.deactivate("deck-b", mockApp);
+    setSharedDeckLayers("deckviz", []);
+    assert.deepEqual(drawn(), []);
+  });
+
+  it("does not offer setDeckLayers where the host has none", () => {
+    const manager = new PluginManager();
+    let seen: GeoLibreAppAPI | undefined;
+    manager.register(testPlugin({ id: "no-deck", activate: (api) => void (seen = api) }));
+    manager.activate("no-deck", {} as GeoLibreAppAPI);
+    assert.equal(seen?.setDeckLayers, undefined);
   });
 });

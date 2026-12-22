@@ -18,6 +18,18 @@ import { getActiveMeanRadiusMeters } from "@geolibre/core/worker-safe";
  * Distances use the haversine formula on the active body's mean radius, so the
  * A* heuristic (straight-line distance times the cheapest cost per metre in the
  * graph) never overestimates and A* returns the same optimum as Dijkstra.
+ *
+ * Turn rules ({@link LocalNetwork.setTurnRules}) switch the searches from
+ * nodes to directed edges: a search state is "has just traversed edge e in
+ * direction d", so the cost of moving from one edge to the next (a turn table
+ * entry, a left or right turn penalty, a U-turn) can depend on the edge the
+ * route arrived by. With no turn rules the original node search runs, so
+ * results without turn rules are unchanged.
+ *
+ * The searches can run in WebAssembly ({@link setNetworkSearchEngine},
+ * `local-network-wasm.ts`): the graph stays here, and an engine receives it as
+ * typed arrays and returns the same search arrays. Both engines follow the
+ * same heap and relaxation order, so they agree on costs and paths.
  */
 
 /** How the cost of traversing an edge is derived. */
@@ -79,6 +91,240 @@ export interface SearchResult {
   prevEdge: Int32Array;
   /** Previous node on the best path (-1 for sources and unreached nodes). */
   prevNode: Int32Array;
+  /** Directed-edge search state, present when the network has turn rules. */
+  turns?: TurnSearchState;
+  /** With {@link NetworkSearchOptions.stopAt}: weighted nodes settled, in order. */
+  settledTargets?: number[];
+}
+
+/** Tracks a {@link NetworkSearchStop} as nodes settle; returns true to stop. */
+function stopTracker(
+  stop: NetworkSearchStop | undefined,
+  result: SearchResult,
+): (node: number) => boolean {
+  if (!stop) return () => false;
+  const settled: number[] = [];
+  result.settledTargets = settled;
+  let found = 0;
+  return (node) => {
+    const weight = stop.weights[node];
+    if (weight > 0) {
+      settled.push(node);
+      found += weight;
+    }
+    return found >= stop.count;
+  };
+}
+
+/**
+ * Directed-edge search state. State `2 * e` traverses edge `e` from `a` to
+ * `b`, and `2 * e + 1` from `b` to `a`.
+ */
+export interface TurnSearchState {
+  /**
+   * Forward search: the cost of starting each traversal (the cost to its
+   * start node plus the turn onto it). Reverse search: the cost still to go
+   * once the traversal ends (the turn off it plus the cost onward).
+   */
+  entry: Float64Array;
+  /** The neighboring state on the best path toward the search sources. */
+  prevState: Int32Array;
+  /** Per node, the state that first reached it (-1 for sources). */
+  bestState: Int32Array;
+  /** Whether the search followed edges against travel (toward the sources). */
+  reverse: boolean;
+}
+
+/** Where U-turns (reversing onto the edge just traversed) are allowed. */
+export type UTurnPolicy = "allow" | "junctions" | "dead-ends" | "never";
+
+/** One turn table entry, between two network features by index. */
+export interface TurnTableEntry {
+  /** Index of the feature the turn leaves. */
+  from: number;
+  /** Index of the feature the turn enters. */
+  to: number;
+  /** Added cost, in the edge cost unit; Infinity prohibits the turn. */
+  cost: number;
+}
+
+/** Turn restrictions and costs for {@link LocalNetwork.setTurnRules}. */
+export interface TurnRules {
+  /**
+   * Turns from one feature to another, applied wherever an edge of `from`
+   * meets an edge of `to`. When several entries name the same pair, the
+   * largest cost wins, so a prohibition overrides a cost.
+   */
+  table?: TurnTableEntry[];
+  /** Cost added for a left turn at a junction (three or more edges). */
+  leftCost?: number;
+  /** Cost added for a right turn at a junction (three or more edges). */
+  rightCost?: number;
+  /** Cost added for a U-turn where one is allowed. */
+  uturnCost?: number;
+  /** Where U-turns are allowed (default `allow`, anywhere). */
+  uturns?: UTurnPolicy;
+  /**
+   * Deflections up to this many degrees either way count as straight on and
+   * pay no left or right turn cost (default 30).
+   */
+  straightAngle?: number;
+}
+
+/** {@link TurnRules} with defaults applied and the table keyed for lookup. */
+export interface CompiledTurnRules {
+  table: Map<number, Map<number, number>>;
+  leftCost: number;
+  rightCost: number;
+  uturnCost: number;
+  uturns: UTurnPolicy;
+  straightAngle: number;
+}
+
+/** Total adjacency entries a local network run may inspect across its searches. */
+export const MAX_NETWORK_ADJACENCY_VISITS = 50_000_000;
+
+/** Mutable allowance shared by every search in one processing run. */
+export interface NetworkSearchBudget {
+  remainingAdjacencyVisits: number;
+}
+
+/**
+ * Stop a search once enough weighted nodes are settled (closest facility:
+ * the facilities at each node). Settled weighted nodes are reported, in
+ * settle order, in {@link SearchResult.settledTargets}.
+ */
+export interface NetworkSearchStop {
+  /** Weight per node; nodes with weight 0 do not count. */
+  weights: Uint32Array;
+  /** Settled weight that stops the search. */
+  count: number;
+}
+
+/** Search limits and callbacks; an omitted budget starts a fresh allowance. */
+export interface NetworkSearchOptions {
+  target?: number;
+  astar?: boolean;
+  maxCost?: number;
+  reverse?: boolean;
+  /** Called per settled node; return true to stop. Runs the JS engine. */
+  onSettle?: (node: number, cost: number) => boolean | void;
+  /** A stop condition every engine supports (prefer it to `onSettle`). */
+  stopAt?: NetworkSearchStop;
+  budget?: NetworkSearchBudget;
+}
+
+/** A search an engine runs in bounded steps. */
+export interface NetworkSearchRun {
+  /**
+   * Advances the search by about `maxVisits` adjacency entries, charging the
+   * budget it was started with.
+   *
+   * @returns True once the search is complete.
+   * @throws RangeError when the adjacency budget runs out.
+   */
+  step(maxVisits: number): boolean;
+  /** The finished search, in the same form as {@link LocalNetwork.searchJs}. */
+  result(): SearchResult;
+  /** Releases engine memory; the run cannot be used afterwards. */
+  dispose(): void;
+}
+
+/**
+ * An alternative implementation of {@link LocalNetwork.searchJs}, such as the
+ * WebAssembly engine. It must return the same result as the JS search.
+ */
+export interface NetworkSearchEngine {
+  /** Short name for logs. */
+  readonly name: string;
+  /**
+   * Readies the engine for `net` (copying the graph in, for one) and says
+   * whether its searches will run here; false means they fall back to JS.
+   */
+  prepare?(net: LocalNetwork): boolean;
+  /**
+   * Starts a search, or returns null when this engine cannot run it (an
+   * `onSettle` callback, for one), so the JS search runs instead.
+   */
+  start(
+    net: LocalNetwork,
+    sources: number[],
+    options: NetworkSearchOptions,
+    budget: NetworkSearchBudget,
+  ): NetworkSearchRun | null;
+}
+
+let searchEngine: NetworkSearchEngine | null = null;
+
+/**
+ * Routes every later {@link LocalNetwork.search} through `engine`, or back to
+ * the JS search with null. The engine is per thread (the processing worker
+ * sets its own).
+ *
+ * @param engine - The engine, or null for the JS search.
+ */
+export function setNetworkSearchEngine(engine: NetworkSearchEngine | null): void {
+  searchEngine = engine;
+}
+
+/** The engine {@link LocalNetwork.search} uses, or null for the JS search. */
+export function getNetworkSearchEngine(): NetworkSearchEngine | null {
+  return searchEngine;
+}
+
+/** Hooks that let a chunked search yield to its host and stop early. */
+export interface NetworkSearchYield {
+  /** Resolves once the host has had a turn (a timer, for one). */
+  yieldToHost: () => Promise<void>;
+  /** Whether to abandon the search. */
+  aborted: () => boolean;
+  /** Adjacency entries per chunk (default {@link NETWORK_SEARCH_CHUNK}). */
+  chunk?: number;
+}
+
+/** Adjacency entries a chunked search inspects between yields. */
+export const NETWORK_SEARCH_CHUNK = 250_000;
+
+/** Create an independent adjacency allowance, optionally smaller for a caller. */
+export function createNetworkSearchBudget(
+  limit = MAX_NETWORK_ADJACENCY_VISITS,
+): NetworkSearchBudget {
+  if (!Number.isSafeInteger(limit) || limit < 0)
+    throw new RangeError("Invalid network adjacency budget");
+  return { remainingAdjacencyVisits: limit };
+}
+
+/** Charge even entries that will be skipped because their state is settled. */
+function chargeAdjacencyVisit(budget: NetworkSearchBudget): void {
+  if (budget.remainingAdjacencyVisits <= 0) {
+    throw new RangeError(
+      "Local network adjacency work budget exceeded; use a smaller network or selection",
+    );
+  }
+  budget.remainingAdjacencyVisits -= 1;
+}
+
+/** Non-negative finite cost, or 0. */
+function turnCostValue(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Whether `rules` change any route: a turn table entry, a positive turn cost,
+ * or a U-turn limit. Inactive rules leave the node search in place.
+ *
+ * @param rules - The turn rules to inspect.
+ * @returns True when the rules need the directed-edge search.
+ */
+export function turnRulesActive(rules: TurnRules | null | undefined): boolean {
+  if (!rules) return false;
+  return (
+    (rules.table?.length ?? 0) > 0 ||
+    turnCostValue(rules.leftCost) > 0 ||
+    turnCostValue(rules.rightCost) > 0 ||
+    turnCostValue(rules.uturnCost) > 0 ||
+    (rules.uturns ?? "allow") !== "allow"
+  );
 }
 
 const DEG = Math.PI / 180;
@@ -443,13 +689,165 @@ export class LocalNetwork {
       );
   };
   private extent = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  private turnRules: CompiledTurnRules | null = null;
+  private revisionCount = 0;
+
+  /**
+   * Bumped by every change that can alter a search (nodes, edges, splits,
+   * costs, turn rules), so an engine can cache a copy of the graph. Code that
+   * edits {@link edges} in place must call {@link touch}.
+   */
+  get revision(): number {
+    return this.revisionCount;
+  }
+
+  /**
+   * Marks the graph as changed after an in-place edit of its edges, and
+   * recomputes the A* heuristic scale, which a lowered cost would otherwise
+   * leave overestimating.
+   */
+  touch(): void {
+    this.revisionCount++;
+    this.minCostPerMeter = Infinity;
+    for (const edge of this.edges) this.updateHeuristic(edge);
+  }
+
+  /** The active turn rules with defaults applied, or null. */
+  get compiledTurnRules(): Readonly<CompiledTurnRules> | null {
+    return this.turnRules;
+  }
 
   get nodeCount(): number {
     return this.lon.length;
   }
 
+  /** Whether searches apply turn rules (directed-edge states). */
+  get hasTurnRules(): boolean {
+    return this.turnRules !== null;
+  }
+
+  /**
+   * Entries one search allocates: nodes, or directed edges with turn rules.
+   * Callers multiply it by their search count to bound a run's work.
+   */
+  get searchStateCount(): number {
+    return this.turnRules ? 2 * this.edges.length : this.nodeCount;
+  }
+
+  /**
+   * Applies turn restrictions and costs to later searches, or removes them
+   * with null. Rules that change nothing ({@link turnRulesActive}) are
+   * dropped, so the faster node search keeps running.
+   *
+   * @param rules - The turn rules, or null for free turns.
+   */
+  setTurnRules(rules: TurnRules | null): void {
+    this.revisionCount++;
+    if (!rules || !turnRulesActive(rules)) {
+      this.turnRules = null;
+      return;
+    }
+    const table = new Map<number, Map<number, number>>();
+    for (const entry of rules.table ?? []) {
+      if (entry.from === entry.to) continue;
+      // An invalid cost prohibits the turn, as a blank cost cell does.
+      const cost = Number.isNaN(entry.cost) || entry.cost < 0 ? Infinity : entry.cost;
+      let row = table.get(entry.from);
+      if (!row) {
+        row = new Map();
+        table.set(entry.from, row);
+      }
+      row.set(entry.to, Math.max(row.get(entry.to) ?? 0, cost));
+    }
+    const straight = rules.straightAngle;
+    this.turnRules = {
+      table,
+      leftCost: turnCostValue(rules.leftCost),
+      rightCost: turnCostValue(rules.rightCost),
+      uturnCost: turnCostValue(rules.uturnCost),
+      uturns: rules.uturns ?? "allow",
+      straightAngle:
+        typeof straight === "number" && Number.isFinite(straight)
+          ? Math.min(180, Math.max(0, straight))
+          : 30,
+    };
+  }
+
+  /** Start node of a directed-edge state. */
+  private stateFrom(state: number): number {
+    const edge = this.edges[state >> 1];
+    return state & 1 ? edge.b : edge.a;
+  }
+
+  /** End node of a directed-edge state. */
+  private stateTo(state: number): number {
+    const edge = this.edges[state >> 1];
+    return state & 1 ? edge.a : edge.b;
+  }
+
+  /** Travel cost of a directed-edge state (Infinity when not allowed). */
+  private stateCost(state: number): number {
+    const edge = this.edges[state >> 1];
+    return state & 1 ? edge.costBA : edge.costAB;
+  }
+
+  /**
+   * Signed deflection at `node` from arriving along `inState` to leaving along
+   * `outState`, in degrees: positive turns left, negative turns right.
+   */
+  turnAngle(inState: number, node: number, outState: number): number {
+    const from = this.stateFrom(inState);
+    const to = this.stateTo(outState);
+    const k = Math.cos(this.lat[node] * DEG);
+    const x1 = longitudeDelta(this.lon[from], this.lon[node]) * k;
+    const y1 = this.lat[node] - this.lat[from];
+    const x2 = longitudeDelta(this.lon[node], this.lon[to]) * k;
+    const y2 = this.lat[to] - this.lat[node];
+    return Math.atan2(x1 * y2 - y1 * x2, x1 * x2 + y1 * y2) / DEG;
+  }
+
+  /**
+   * Cost of moving at `node` from the traversal `inState` onto `outState`
+   * under the current turn rules: Infinity for a prohibited turn, else the
+   * turn table cost plus any left or right turn cost, or the U-turn cost when
+   * `outState` reverses along the same edge.
+   */
+  turnCost(inState: number, node: number, outState: number): number {
+    const rules = this.turnRules;
+    if (!rules) return 0;
+    const inEdge = inState >> 1;
+    const outEdge = outState >> 1;
+    const degree = this.adj[node].length;
+    if (inEdge === outEdge) {
+      const allowed =
+        rules.uturns === "allow" ||
+        (rules.uturns === "junctions" && degree !== 2) ||
+        (rules.uturns === "dead-ends" && degree <= 1);
+      return allowed ? rules.uturnCost : Infinity;
+    }
+    let cost = 0;
+    const fromFeature = this.edges[inEdge].feature;
+    const toFeature = this.edges[outEdge].feature;
+    if (fromFeature !== toFeature) {
+      const entry = rules.table.get(fromFeature)?.get(toFeature);
+      if (entry !== undefined) {
+        if (!Number.isFinite(entry)) return Infinity;
+        cost += entry;
+      }
+    }
+    // Only a junction offers a choice, and only leaving the line is a turn:
+    // a bend in one road is free even where a side road joins at the bend.
+    if (fromFeature !== toFeature && degree >= 3 && (rules.leftCost > 0 || rules.rightCost > 0)) {
+      const angle = this.turnAngle(inState, node, outState);
+      if (angle > rules.straightAngle) cost += rules.leftCost;
+      else if (angle < -rules.straightAngle) cost += rules.rightCost;
+    }
+    return cost;
+  }
+
   /** @internal Adds a node and returns its id. */
   addNode(lon: number, lat: number): number {
+    this.revisionCount++;
     this.lon.push(lon);
     this.lat.push(lat);
     this.adj.push([]);
@@ -463,6 +861,7 @@ export class LocalNetwork {
   /** @internal Adds an edge and returns its id. */
   addEdge(edge: NetworkEdge): number {
     const id = this.edges.length;
+    this.revisionCount++;
     this.edges.push(edge);
     this.adj[edge.a].push(id);
     this.adj[edge.b].push(id);
@@ -499,6 +898,7 @@ export class LocalNetwork {
 
   /** @internal Builds the edge spatial index once the edges are in. */
   buildIndex(): void {
+    this.revisionCount++;
     this.minCostPerMeter = Infinity;
     for (const edge of this.edges) this.updateHeuristic(edge);
     const { minX, minY, maxX, maxY } = this.extent;
@@ -593,6 +993,7 @@ export class LocalNetwork {
 
   /** Splits edge `id` at parameter `t` through an existing node. */
   private splitEdgeAt(id: number, t: number, node: number): number {
+    this.revisionCount++;
     const edge = this.edges[id];
     const tail: NetworkEdge = {
       a: node,
@@ -653,18 +1054,63 @@ export class LocalNetwork {
    * @param options.reverse - Follow edges against their allowed direction,
    *   which gives costs *to* the sources rather than from them.
    * @param options.onSettle - Called per settled node; return true to stop.
+   * @param options.stopAt - Stop once enough weighted nodes are settled.
    * @returns Distances and predecessor links.
    */
-  search(
+  search(sources: number[], options: NetworkSearchOptions = {}): SearchResult {
+    const budget = options.budget ?? createNetworkSearchBudget();
+    const run = searchEngine?.start(this, sources, options, budget);
+    if (!run) return this.searchJs(sources, { ...options, budget });
+    try {
+      // The WASM run takes an f64 and saturates Infinity to "no limit".
+      if (!run.step(Infinity)) throw new Error("The network search did not finish");
+      return run.result();
+    } finally {
+      run.dispose();
+    }
+  }
+
+  /**
+   * {@link search} in chunks, yielding to the host between them so a long
+   * search stays cancellable. The JS search has no yield points, so without
+   * an engine it runs in one piece.
+   *
+   * @param sources - Start nodes (cost 0).
+   * @param options - As for {@link search}.
+   * @param hooks - How to yield, and when to give up.
+   * @returns The search result, or null when `hooks.aborted()` turned true.
+   */
+  async searchChunked(
     sources: number[],
-    options: {
-      target?: number;
-      astar?: boolean;
-      maxCost?: number;
-      reverse?: boolean;
-      onSettle?: (node: number, cost: number) => boolean | void;
-    } = {},
-  ): SearchResult {
+    options: NetworkSearchOptions,
+    hooks: NetworkSearchYield,
+  ): Promise<SearchResult | null> {
+    const budget = options.budget ?? createNetworkSearchBudget();
+    const run = searchEngine?.start(this, sources, options, budget);
+    if (!run) return this.searchJs(sources, { ...options, budget });
+    try {
+      const chunk = Math.max(1, hooks.chunk ?? NETWORK_SEARCH_CHUNK);
+      while (!run.step(chunk)) {
+        await hooks.yieldToHost();
+        if (hooks.aborted()) return null;
+      }
+      return run.result();
+    } finally {
+      run.dispose();
+    }
+  }
+
+  /**
+   * The JS search behind {@link search}, whatever engine is set: the
+   * reference implementation other engines must match.
+   *
+   * @param sources - Start nodes (cost 0).
+   * @param options - As for {@link search}.
+   * @returns Distances and predecessor links.
+   */
+  searchJs(sources: number[], options: NetworkSearchOptions = {}): SearchResult {
+    const budget = options.budget ?? createNetworkSearchBudget();
+    if (this.turnRules) return this.searchTurns(sources, options, budget);
     const n = this.nodeCount;
     const dist = new Float64Array(n).fill(Infinity);
     const prevEdge = new Int32Array(n).fill(-1);
@@ -673,9 +1119,12 @@ export class LocalNetwork {
     const heap = new MinHeap();
     const maxCost = options.maxCost ?? Infinity;
     const target = options.target;
+    // A weighted stop needs nodes settled in true cost order, so it runs
+    // Dijkstra even when a target is given.
     const useHeuristic =
       options.astar === true &&
       target !== undefined &&
+      !options.stopAt &&
       Number.isFinite(this.minCostPerMeter) &&
       this.minCostPerMeter > 0;
     const tLon = target !== undefined ? this.lon[target] : 0;
@@ -684,6 +1133,8 @@ export class LocalNetwork {
       useHeuristic
         ? haversineMeters(this.lon[node], this.lat[node], tLon, tLat) * this.minCostPerMeter
         : 0;
+    const result: SearchResult = { dist, prevEdge, prevNode };
+    const stop = stopTracker(options.stopAt, result);
     for (const s of sources) {
       if (dist[s] === 0) continue;
       dist[s] = 0;
@@ -694,8 +1145,10 @@ export class LocalNetwork {
       if (settled[u]) continue;
       settled[u] = 1;
       if (options.onSettle?.(u, dist[u])) break;
+      if (stop(u)) break;
       if (u === target) break;
       for (const e of this.adj[u]) {
+        chargeAdjacencyVisit(budget);
         const [v, cost] = this.step(e, u, options.reverse === true);
         if (!Number.isFinite(cost) || settled[v]) continue;
         const nd = dist[u] + cost;
@@ -708,7 +1161,112 @@ export class LocalNetwork {
         }
       }
     }
-    return { dist, prevEdge, prevNode };
+    return result;
+  }
+
+  /**
+   * The directed-edge form of {@link search}, used when turn rules are set.
+   * Each state is one traversal of an edge, so a route may pass a node more
+   * than once (around a block to avoid a prohibited turn). `dist`, `prevEdge`
+   * and `prevNode` still report, per node, the cheapest arrival (forward) or
+   * departure (reverse); paths are rebuilt from the states.
+   */
+  private searchTurns(
+    sources: number[],
+    options: NetworkSearchOptions,
+    budget: NetworkSearchBudget,
+  ): SearchResult {
+    const n = this.nodeCount;
+    const m = 2 * this.edges.length;
+    const dist = new Float64Array(n).fill(Infinity);
+    const prevEdge = new Int32Array(n).fill(-1);
+    const prevNode = new Int32Array(n).fill(-1);
+    const entry = new Float64Array(m).fill(Infinity);
+    const prevState = new Int32Array(m).fill(-1);
+    const bestState = new Int32Array(n).fill(-1);
+    const settled = new Uint8Array(m);
+    const heap = new MinHeap();
+    const reverse = options.reverse === true;
+    const maxCost = options.maxCost ?? Infinity;
+    const target = options.target;
+    const result: SearchResult = {
+      dist,
+      prevEdge,
+      prevNode,
+      turns: { entry, prevState, bestState, reverse },
+    };
+    const stop = stopTracker(options.stopAt, result);
+    // A weighted stop needs nodes settled in true cost order, so it runs
+    // Dijkstra even when a target is given.
+    const useHeuristic =
+      options.astar === true &&
+      target !== undefined &&
+      !options.stopAt &&
+      Number.isFinite(this.minCostPerMeter) &&
+      this.minCostPerMeter > 0;
+    const tLon = target !== undefined ? this.lon[target] : 0;
+    const tLat = target !== undefined ? this.lat[target] : 0;
+    const h = (node: number): number =>
+      useHeuristic
+        ? haversineMeters(this.lon[node], this.lat[node], tLon, tLat) * this.minCostPerMeter
+        : 0;
+    // The node a state reaches in search order, and the state leaving (or,
+    // reverse, entering) `node` along edge `e`.
+    const reached = (state: number): number =>
+      reverse ? this.stateFrom(state) : this.stateTo(state);
+    const stateAt = (e: number, node: number): number => {
+      const edge = this.edges[e];
+      return 2 * e + (reverse ? (edge.b === node ? 0 : 1) : edge.a === node ? 0 : 1);
+    };
+    const starts = [...new Set(sources)];
+    for (const s of starts) dist[s] = 0;
+    for (const s of starts) {
+      if (options.onSettle?.(s, 0) || stop(s) || s === target) return result;
+    }
+    for (const s of starts) {
+      for (const e of this.adj[s]) {
+        chargeAdjacencyVisit(budget);
+        const state = stateAt(e, s);
+        const cost = this.stateCost(state);
+        if (!Number.isFinite(cost) || entry[state] <= 0) continue;
+        entry[state] = 0;
+        if (cost <= maxCost) heap.push(cost + h(reached(state)), state);
+      }
+    }
+    while (heap.size) {
+      const [, state] = heap.pop() as [number, number];
+      if (settled[state]) continue;
+      settled[state] = 1;
+      const cost = entry[state] + this.stateCost(state);
+      const node = reached(state);
+      // The first state to reach a node is its cheapest: states pop in cost
+      // order, and the heuristic is the same for every state at one node.
+      if (dist[node] === Infinity) {
+        dist[node] = cost;
+        bestState[node] = state;
+        prevEdge[node] = state >> 1;
+        prevNode[node] = reverse ? this.stateTo(state) : this.stateFrom(state);
+        if (options.onSettle?.(node, cost)) break;
+        if (stop(node)) break;
+        if (node === target) break;
+      }
+      for (const e of this.adj[node]) {
+        chargeAdjacencyVisit(budget);
+        const next = stateAt(e, node);
+        if (settled[next]) continue;
+        const nextCost = this.stateCost(next);
+        if (!Number.isFinite(nextCost)) continue;
+        const turn = reverse ? this.turnCost(next, node, state) : this.turnCost(state, node, next);
+        if (!Number.isFinite(turn)) continue;
+        const start = cost + turn;
+        if (start < entry[next]) {
+          entry[next] = start;
+          prevState[next] = state;
+          if (start + nextCost <= maxCost) heap.push(start + nextCost + h(reached(next)), next);
+        }
+      }
+    }
+    return result;
   }
 
   /**
@@ -718,6 +1276,7 @@ export class LocalNetwork {
    */
   pathTo(result: SearchResult, target: number): NetworkPath | null {
     if (!Number.isFinite(result.dist[target])) return null;
+    if (result.turns) return this.turnPathTo(result, result.turns, target);
     const nodes: number[] = [target];
     let length = 0;
     let cur = target;
@@ -735,6 +1294,28 @@ export class LocalNetwork {
     };
   }
 
+  /** {@link pathTo} over directed-edge states, nodes listed from the source. */
+  private turnPathTo(result: SearchResult, turns: TurnSearchState, target: number): NetworkPath {
+    const states: number[] = [];
+    for (let s = turns.bestState[target]; s >= 0; s = turns.prevState[s]) states.push(s);
+    // Forward chains run target back to source; reverse chains run in travel
+    // order from the target toward the source. Either way, put them in travel
+    // order, then list nodes from the search source as the node search does.
+    const travel = turns.reverse ? states : states.reverse();
+    const nodes = travel.length
+      ? [this.stateFrom(travel[0]), ...travel.map((s) => this.stateTo(s))]
+      : [target];
+    if (turns.reverse) nodes.reverse();
+    let length = 0;
+    for (const s of travel) length += this.edges[s >> 1].length;
+    return {
+      nodes,
+      coordinates: nodes.map((node) => [this.lon[node], this.lat[node]]),
+      cost: result.dist[target],
+      length,
+    };
+  }
+
   /**
    * Shortest path between two nodes.
    *
@@ -743,8 +1324,13 @@ export class LocalNetwork {
    * @param astar - Use A* (same optimum as Dijkstra, fewer nodes settled).
    * @returns The path, or null when `to` is unreachable.
    */
-  shortestPath(from: number, to: number, astar = true): NetworkPath | null {
-    return this.pathTo(this.search([from], { target: to, astar }), to);
+  shortestPath(
+    from: number,
+    to: number,
+    astar = true,
+    budget?: NetworkSearchBudget,
+  ): NetworkPath | null {
+    return this.pathTo(this.search([from], { target: to, astar, budget }), to);
   }
 
   /**
@@ -769,17 +1355,21 @@ export class LocalNetwork {
       if (cost <= 0) return 1;
       return Math.min(1, (maxCost - start) / cost);
     };
-    for (const edge of this.edges) {
-      // Costs of leaving each end: a toward b and b toward a.
-      const fromA = reach(result.dist[edge.a], reverse ? edge.costBA : edge.costAB);
-      const fromB = reach(result.dist[edge.b], reverse ? edge.costAB : edge.costBA);
+    const entry = result.turns?.entry;
+    this.edges.forEach((edge, e) => {
+      // Costs of leaving each end: a toward b and b toward a. With turn rules
+      // the cost at each end is that of the traversal itself, turn included.
+      const startA = entry ? entry[reverse ? 2 * e + 1 : 2 * e] : result.dist[edge.a];
+      const startB = entry ? entry[reverse ? 2 * e : 2 * e + 1] : result.dist[edge.b];
+      const fromA = reach(startA, reverse ? edge.costBA : edge.costAB);
+      const fromB = reach(startB, reverse ? edge.costAB : edge.costBA);
       if (fromA + fromB >= 1) {
         pieces.push([lerp(edge, 0), lerp(edge, 1)]);
-        continue;
+        return;
       }
       if (fromA > 0) pieces.push([lerp(edge, 0), lerp(edge, fromA)]);
       if (fromB > 0) pieces.push([lerp(edge, 1 - fromB), lerp(edge, 1)]);
-    }
+    });
     return pieces.flatMap(splitNetworkLine);
   }
 }

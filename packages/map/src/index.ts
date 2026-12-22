@@ -2,6 +2,7 @@
 // headless entry leaves this out and tiles inline).
 import "./geojson-vt-worker-factory";
 
+export { boundsCenter, focusSearchResult, searchBounds } from "./search-focus";
 export { MapboxCanvas, type MapboxCanvasProps } from "./MapboxCanvas";
 export { ArcgisCanvas, type ArcgisCanvasProps } from "./ArcgisCanvas";
 export {
@@ -28,6 +29,14 @@ export { MapboxEngine, MAPBOX_CAPABILITIES } from "./mapbox-engine";
 export { rendererCapabilities } from "./renderer-capabilities";
 export { resolveMapCrs, type ResolvedMapCrs } from "./map-crs";
 export { requestInitialMapCrsFrame } from "./active-map-crs";
+export {
+  WMTS_PROXY_PATH,
+  WMTS_TILE_PROTOCOL,
+  ensureWmtsTileProtocol,
+  fetchWmtsTileBytes,
+  setWmtsTileFetcher,
+  type WmtsTileFetcher,
+} from "./wmts-tile-protocol";
 export {
   isMapboxSupportedLayer,
   mapboxUnsupportedStyleSettings,
@@ -81,7 +90,18 @@ export { getPrimaryCesiumControlHost } from "./cesium-control-host";
 // a value export here would drag the widget chrome onto the 2D boot path that
 // `CesiumCanvas`'s dynamic import exists to keep it off.
 export type { CesiumWidgetControlLabels } from "./cesium-widget-controls";
-export { isCesiumSupportedLayerType } from "./cesium-layer-sync";
+export {
+  isCesiumSupportedLayerType,
+  type CesiumPointCloudBridge,
+  type CesiumPointCloudSnapshot,
+  type CesiumPointCloudSummary,
+} from "./cesium-layer-sync";
+export type {
+  PointCloudClassStyle,
+  PointCloudClassStyleMap,
+  PointCloudColorScheme,
+} from "./cesium-point-cloud";
+export type { PointCloudNodeRange } from "./cesium-point-cloud-stream";
 export {
   classifyLayer,
   type LayerKind,
@@ -118,6 +138,7 @@ export {
   MAPLIBRE_CAPABILITIES,
   type BuiltInMapControl,
   type CameraIdleEvent,
+  type FitBoundsOptions,
   type FlyToCamera,
   type IdentifiedFeature,
   type ManualPlacementOptions,
@@ -209,7 +230,11 @@ export {
   unregisterPMTilesArchive,
   unregisterPMTilesSource,
 } from "./pmtiles-archive";
-export { setExternalDeckLayerOrderHandler } from "./layer-sync";
+export {
+  nextSourceReloadRevision,
+  normalizeSourceReloadRevision,
+  setExternalDeckLayerOrderHandler,
+} from "./layer-sync";
 export {
   createPMTilesStoreLayer,
   pmtilesNativeLayerIds,
@@ -255,3 +280,89 @@ export {
   type WmsIdentifyProjection,
   type WmsIdentifyProjectionResolver,
 } from "./identify-sources";
+export {
+  StreamingLayerController,
+  type StreamingConnectionStatus,
+  type StreamingLayerControllerCallbacks,
+  type StreamingSubscriptionHandle,
+  type StreamingTransportAdapters,
+} from "./streaming-controller";
+export {
+  createCachedCogRangeClient,
+  getByteRangeCache,
+  hasSensitiveAuthHeaders,
+  MAX_CACHED_BYTE_RANGE_BYTES,
+  parseHttpByteRangeHeader,
+  setByteRangeCache,
+  type ByteRangeCache,
+  type ByteRangeCacheEntry,
+  type ByteRangeCacheMeta,
+  type CogClientResponseLike,
+  type CogRangeClientLike,
+} from "./range-cache";
+export {
+  buildGeoArrowBinaryData,
+  buildGeoArrowDeckLayerDescriptor,
+  buildGeoArrowDeckOptionsFromLayer,
+  canRenderLayerWithGeoArrowDeck,
+  evaluateGeoArrowBrushMask,
+  getGeoArrowDeckOverlayHost,
+  onGeoArrowDeckOverlayHostChange,
+  parseCssColorRgba,
+  releaseSharedGeoArrowDeckLayers,
+  resolveGeoArrowPickedFeature,
+  setGeoArrowDeckOverlayHost,
+  syncSharedGeoArrowDeckLayers,
+  triangulatePolygonRingsInto,
+  type DeckBinaryAttribute,
+  type DeckBinaryLinesSection,
+  type DeckBinaryPointsSection,
+  type DeckBinaryPolygonsSection,
+  type GeoArrowBinaryData,
+  type GeoArrowBinaryPaths,
+  type GeoArrowBinaryPoints,
+  type GeoArrowBinaryPolygons,
+  type GeoArrowBrushPredicate,
+  type GeoArrowDeckLayerDescriptor,
+  type GeoArrowDeckOptions,
+  type GeoArrowDeckOverlayHost,
+  type RgbaTuple,
+} from "./geoarrow-deck-layer";
+export {
+  buildColorRampLut,
+  compileRasterGlslShader,
+  compileRasterWgslShader,
+  detectRasterGpuBackend,
+  detectRasterGpuBackendAsync,
+  evaluateRasterShaderCpu,
+  packRasterShaderUniforms,
+  parseBandMathExpression,
+  spectralIndexFormula,
+  type BandMathNode,
+  type ContrastStretchMode,
+  type RasterGpuBackend,
+  type RasterShaderSpec,
+  type SpectralIndexPreset,
+} from "./raster-shader-pipeline";
+export {
+  disposeSharedRasterShaderHost,
+  getSharedRasterShaderHost,
+  packBandsToRgbaSlices,
+  RasterShaderRuntimeHost,
+  type RasterShaderHostCacheStats,
+  type RasterShaderHostOptions,
+  type RasterShaderRenderResult,
+  type WebGl2ContextLike,
+  type WebGpuBufferLike,
+  type WebGpuCommandEncoderLike,
+  type WebGpuDeviceLike,
+  type WebGpuRenderPassEncoderLike,
+  type WebGpuTextureLike,
+} from "./raster-shader-host";
+export {
+  isValidPersistedShaderSpec,
+  referencedBandsForShaderSpec,
+  renderCogTileWithShader,
+  resolveCogShaderSpec,
+  unpackRgbaTileToBands,
+} from "./cog-imagery";

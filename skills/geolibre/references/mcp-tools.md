@@ -16,6 +16,7 @@ Pick by what the data **is**:
 | You have | Tool | Notes |
 | --- | --- | --- |
 | A GeoJSON URL, file, or literal | `add_geojson_layer` | Inlined into the project. Self-contained. **The only kind `classify_layer` can style.** Cap: 50 MB. |
+| A supplied GeoJSON query result and its DuckDB SQL | `add_sql_query_layer` | Saves the snapshot. Refresh in the app re-executes SQL against the other project layers using SQL Workspace table names. |
 | A big remote FlatGeobuf / GeoParquet / GeoJSON | `add_vector_layer` | Read in place, not copied. No attribute table in the file. |
 | A Cloud Optimized GeoTIFF / COG | `add_raster_layer` | `bands`, `colormap`, `rescale`. |
 | An XYZ raster tile template (`{z}/{x}/{y}.png`) | `add_tile_layer` | Basemaps like OSM go here, not `set_basemap`. |
@@ -23,8 +24,9 @@ Pick by what the data **is**:
 | A PMTiles archive, or a vector tile service | `add_tiles_layer` | `kind="pmtiles"` (with `tile_type`) or `kind="vector-tiles"`. |
 | A WMS or WMTS endpoint | `add_ogc_layer` | `service="wms"` or `"wmts"`. |
 | A WFS feature type | `add_wfs_layer` | Fetched by the app each time the project opens; the endpoint must return GeoJSON. |
-| An ArcGIS REST MapServer, ImageServer, or FeatureServer layer | `add_arcgis_layer` | `service="map"`, `"image"`, or `"feature"`. No tokens. A VectorTileServer goes to `add_tiles_layer`. |
-| A Zarr data cube (climate, ocean, imagery stacks) | `add_zarr_layer` | One `variable`, sliced with `selector`. Not Icechunk or local stores. |
+| An ArcGIS REST MapServer, ImageServer, or FeatureServer layer | `add_arcgis_layer` | `service="map"`, `"image"`, or `"feature"`; `tiled=True` uses a validated public map/image cache. No tokens. A VectorTileServer goes to `add_arcgis_vector_tile_layer`. |
+| An ArcGIS VectorTileServer | `add_arcgis_vector_tile_layer` | Drawn with the service's own style, read once and stored. Public services only (no tokens or portal items); metadata reads are capped at 2 MiB / 8 MiB with a 30-second deadline each. |
+| A Zarr data cube (climate, ocean, imagery stacks) | `add_zarr_layer` | One `variable`, sliced with `selector`. For a public HTTP(S) Icechunk repository, set `icechunk_branch="main"`. Local stores need a session reader. |
 | A georeferenced video | `add_video_layer` | `https://` URLs plus four corner coordinates. |
 | A LAS/LAZ/COPC/EPT point cloud | `add_lidar_layer` | COPC and EPT stream by level of detail; the app's Point Cloud Annotation plugin can label it. |
 | An ICESat-2 (ATL06, ATL08) or GEDI (L2A, L2B, L4A) `.h5` granule | `add_spaceborne_lidar_layer` | Local file in the workspace; needs `geolibre[spaceborne]`. `bbox` for a regional subset of a GEDI orbit. |
@@ -32,7 +34,8 @@ Pick by what the data **is**:
 | A Cesium Ion asset (tileset or imagery) | `add_cesium_ion_layer` | 3D globe only: pair it with `set_renderer` / `primaryRenderer: "cesium"`. `kind="imagery"` for imagery. |
 | A CZML (Cesium Language) dynamic scene: orbits, tracks, moving models | `add_czml_layer` | 3D globe only: `url` for a `.czml` document, or `data` for its packet array inline. The globe follows the document's `clock`. |
 | Native KML/KMZ with document styling | `add_cesium_kml_layer` | 3D globe only. Supply `url`, inline XML in `data`, or a KMZ data URL. Package local icons and overlays in KMZ for sharing. |
-| A Shapefile, GeoPackage, KML, CSV | Convert first | Read it with GeoPandas and pass GeoJSON to `add_geojson_layer`, or use the Python API's `Map.add_shp` / `Map.add_gpkg` / `Map.add_kml` / `Map.add_csv`. |
+| A WebSocket, SSE, MQTT, or OGC SensorThings stream configuration | `add_streaming_layer` | Persists the `streaming` config (trails, temporal window, geofences) and an initial GeoJSON snapshot; projects currently render the saved snapshot statically until live subscription startup is wired on project open. |
+| A local Shapefile, GeoPackage, GeoParquet, FlatGeobuf, KML, CSV, TSV, or NDJSON file | `add_vector_file` | Reads from the workspace, reprojects to EPSG:4326, and inlines into the project (50 MB cap). |
 
 Layers draw bottom-first. Every `add_*` takes an optional `index` (draw-order
 position); omitted, the layer goes on top.
@@ -81,8 +84,11 @@ active workspace roots. Call it before guessing any of those names.
 
 ```text
 add_geojson_layer(path, name, data, style=None, index=None)
+add_sql_query_layer(path, name, data, sql, style=None, index=None)
 add_vector_layer(path, name, url, render_mode="geojson", data_format=None,
                  source_layer=None, style=None, index=None)
+add_vector_file(path, name, input_file, data_format=None, source_layer=None,
+                lon_field=None, lat_field=None, style=None, index=None)
 add_raster_layer(path, name, url, bands=None, colormap=None, rescale=None,
                  style=None, index=None)
 add_tile_layer(path, name, url, tile_size=256, attribution=None, index=None)
@@ -93,14 +99,16 @@ add_planetary_computer_layer(path, collection, item=None, name=None, datetime=No
 add_ogc_layer(path, name, service, endpoint, layers=None, styles="",
               image_format="image/png", transparent=True, tile_size=256,
               version="1.1.1", crs=None, bounds=None, index=None)
-add_wfs_layer(path, name, endpoint, type_name, version="2.0.0",
+add_wfs_layer(path, name, endpoint, type_name, version=None,
               output_format="application/json", srs_name="EPSG:4326",
               max_features=1000, index=None)
-add_arcgis_layer(path, name, url, service="map", sublayers=None,
+add_arcgis_layer(path, name, url, service="map", tiled=False, sublayers=None,
                  rendering_rule=None, max_features=None, bounds=None,
                  attribution=None, index=None)
+add_arcgis_vector_tile_layer(path, url, name=None, bounds=None, attribution=None,
+                             index=None)
 add_zarr_layer(path, name, url, variable, selector=None, clim=None,
-               colormap=None, bounds=None, crs=None, index=None)
+               colormap=None, bounds=None, crs=None, index=None, icechunk_branch=None)
 add_video_layer(path, name, urls, coordinates, index=None)
 add_tiles_layer(path, name, url, kind="pmtiles", tile_type="vector",
                 source_layers=None, style=None, index=None)
@@ -112,6 +120,11 @@ add_3d_tiles_layer(path, name, url=None, ion_asset_id=None, altitude_offset=0, i
 add_cesium_ion_layer(path, name, asset_id, kind="3d-tiles", altitude_offset=0, index=None)
 add_czml_layer(path, name, url=None, data=None, index=None)
 add_cesium_kml_layer(path, name, url=None, data=None, index=None)
+add_streaming_layer(path, name, protocol, url, topic=None, entity_id_field=None,
+                    timestamp_field=None, trail_max_points=None,
+                    max_entities=None, temporal_window_ms=None,
+                    poll_interval_ms=None, geofences=None, style=None,
+                    index=None)
 ```
 
 - `add_geojson_layer(data=...)` takes an `http(s)` URL, a workspace file path,
@@ -119,6 +132,12 @@ add_cesium_kml_layer(path, name, url=None, data=None, index=None)
 - `add_vector_layer(render_mode=...)`: `"geojson"` loads it into a GeoJSON
   source; `"tiles"` tiles it in the browser as you pan. `data_format` overrides
   the format detected from the URL (`flatgeobuf`, `geoparquet`, `geojson`).
+- `add_vector_file(input_file=...)`: reads a local vector file inside the
+  workspace (GeoJSON, NDJSON/GeoJSONL, CSV/TSV, Shapefile, GeoPackage,
+  GeoParquet, FlatGeobuf, KML), reprojects to EPSG:4326, enforces the 50 MB
+  inlined GeoJSON cap, and adds it as an inline GeoJSON layer. Use
+  `source_layer` for multi-layer GeoPackages and `lon_field`/`lat_field` for
+  CSV/TSV files.
 - `add_raster_layer`: `bands` are **1-based** (`[1]` single-band, `[1, 2, 3]`
   RGB), and `rescale` is a list of `[min, max]` pairs, one per band
   (`[[0, 3000]]`). The COG URL must be publicly readable **and CORS-enabled** —
@@ -155,16 +174,33 @@ add_cesium_kml_layer(path, name, url=None, data=None, index=None)
   warps those tiles into Web Mercator, while the web build and `export_html`
   pages cannot show them.
 - `add_wfs_layer` stores only the GetFeature request; the app downloads the
-  features when the project opens, so nothing is inlined.
+  features when the project opens, so nothing is inlined. Omit `version` (or
+  pass a blank value) to infer `2.0.0`, `1.1.0`, or `1.0.0` from the endpoint's
+  first non-empty `VERSION` when decoded `SERVICE` is absent, blank, or WFS.
+  Numeric patch variants map to those form-supported versions; all other
+  inferred values use `2.0.0`. A nonblank explicit version is stripped and used
+  as-is.
 - `add_arcgis_layer`: `map` and `image` draw raster tiles from the service's
   `/export` or `/exportImage` endpoint (`sublayers` like `"0,2"` for a
   MapServer, `rendering_rule` such as `{"rasterFunction": "Hillshade"}` for
   an ImageServer). `feature` takes a layer URL ending in `/<id>` and loads the
   features in view on the MapLibre renderer. Pass `bounds` so zoom to layer
-  works.
-- `add_zarr_layer`: `selector` fixes the non-spatial dimensions
-  (`{"time": 0}`), `clim` is the `[min, max]` color range. The app re-adds
-  the layer through its Zarr control on open and gives it a new id.
+  works. `tiled=True` fetches public map/image metadata and validates its XYZ
+  grid before saving a `/tile/{z}/{y}/{x}` source, tile size and zoom range.
+  This mode refuses dynamic sublayers/rendering rules, incompatible grids and
+  raw LERC caches; use the default export mode for dynamic rendering. Public
+  metadata reads are limited to 2 MiB with a 30-second deadline checked before
+  and after each read, including public-address checks on redirects. An
+  in-flight socket read can delay reporting the deadline error until it
+  finishes or reaches its 30-second socket timeout. The declared grid must stay within one
+  pixel of the standard XYZ grid over each full zoom-level extent.
+  Connection, redirects and headers use the socket inactivity timeout; elapsed
+  time is checked only around body reads, without hard wall-clock cancellation.
+- `add_zarr_layer`: `selector` fixes the non-spatial dimensions, by
+  array position (`{"time": {"selected": 0, "type": "index"}}`) or coordinate
+  value (`{"band": "B04"}`, MapLibre renderer only: use the position on the
+  globe or ArcGIS); `clim` is the `[min, max]` color range. The app re-adds the layer through its Zarr control
+  on open and gives it a new id.
 
 ### Editing
 
@@ -184,8 +220,22 @@ set_layer_metadata(path, layer, title=None, abstract=None, keywords=None,
                    merge=True)
 classify_layer(path, layer, column, class_count=5, colormap="viridis",
                scheme="equal-interval")
+classify_bivariate_layer(path, layer, x_field, y_field, grid_size=3,
+                         method="quantile", palette="stevens-pink-blue",
+                         x_label=None, y_label=None, missing_color="#cbd5e1")
 list_layer_properties(path, layer)
 set_layer_filter(path, layer, expression=None)
+list_quick_filters(path, layer)
+add_quick_filter(path, layer, field, kind, filter_id=None, enabled=None,
+                 values=None, include_blank=None, min_value=None,
+                 max_value=None, start=None, end=None, date_kind=None,
+                 operator=None, text=None, overwrite=False)
+set_quick_filters(path, layer, filters)
+remove_quick_filter(path, layer, filter_ref)
+set_layer_derivation(path, layer, kind=None, tool_id=None, parameters=None,
+                     parameter_bindings=None, sql=None, engine="duckdb",
+                     upstream_layer_ids=None, parameter_ids=None,
+                     model_id=None, output_node_id=None, auto_update=True)
 set_floor_picker(path, layer, field="level", level=None, mode=None)
 set_labels(path, layer, field=None, expression=None, enabled=None,
            placement=None, size=None, color=None, halo_color=None,
@@ -236,6 +286,11 @@ writes: `[">=", ["get", "pop"], 100000]`, or several combined with `all` /
 `any`. The data is untouched. Omit `expression` to clear it. An expression that
 is not true/false (`["get", "pop"]`) is refused, because the app would drop it
 on load.
+
+`add_quick_filter` replaces an existing filter only when `overwrite=True` and
+the existing `filter_id` is supplied; omitting `filter_id` generates a new id
+and appends another control even for the same field. If an add reply is lost,
+call `list_quick_filters` before retrying without an id.
 
 `set_floor_picker` links an indoor layer (rooms with a `level` or `ordinal`
 field) to the app's on-map floor picker. `level` picks the floor shown (`"0"`,
@@ -386,13 +441,19 @@ Positions are `top-left`, `top-right`, `bottom-left`, `bottom-right`.
 ```text
 show_map(path)
 get_map_preview(path)
+save_map_preview_state(preview_id, expected_version, map_view=None, layer_visibility=None)
+apply_map_preview_style(preview_id, expected_version, layer_id, style)
 approve_map_origin(preview_id, origin)
 fetch_map_resource(preview_id, grant, url, offset=None, length=None)
 close_map_preview(preview_id)
 ```
 
 `show_map` renders the project inline in MCP Apps clients. The other preview
-tools are app-only plumbing; never call them directly. The preview asks for
+tools are app-only plumbing; never call them directly. Opening a preview does
+not write the project; `save_map_preview_state` and `apply_map_preview_style`
+persist explicit user-triggered camera, layer visibility, or bounded layer
+style updates strictly to the preview session's bound file after checking the
+on-disk SHA-256 `expected_version`. The preview asks for
 consent in one panel listing the project's known origins, with Allow all and
 Block all actions. Newly discovered hosts are batched into that panel and still
 require approval before the Python MCP server requests public HTTP/S resources.
@@ -411,7 +472,9 @@ inactivity; successful origin approval and resource authorization refresh the
 idle timeout. Origin grants still last five minutes and renew only for
 already-approved origins. Closing the preview revokes its grants.
 Private/LAN/loopback/link-local destinations,
-known credential-like URL parameters, redirects, compressed responses, and
+known credential-like URL parameters, redirects, non-gzip compressed responses
+(and any compressed Range response; requests always send `accept-encoding: identity`
+and decompress `gzip` only on full responses within the 4 MiB cap), and
 resource bodies larger than 4 MiB or slower than 15 seconds are rejected. Use
 the direct destination URL for a redirect. Reopen with `show_map` to change
 consent or replace an expired session.
@@ -420,16 +483,77 @@ Credential detection is name-based and heuristic; do not supply projects with
 secrets in custom fields or vendor-specific parameters. The server caps active
 previews at 64; closing one frees a slot, and abandoned sessions expire.
 
-### Export
+### Model Builder and app parameters
 
 ```text
+list_models(path)
+add_model(path, name, steps=None, graph=None, model_id=None, overwrite=False)
+remove_model(path, model)
+list_app_parameters(path)
+add_app_parameter(path, param_id, param_type, label=None, description=None,
+                  value=None, default_value=None, min_value=None,
+                  max_value=None, step=None, unit=None, options=None,
+                  min_date=None, max_date=None, overwrite=False)
+set_app_parameters(path, parameters)
+remove_app_parameter(path, param_id)
+```
+
+- `add_model` saves a reusable Model Builder pipeline (`steps` linear chain and/or
+  directed `graph` of `nodes` and `edges`). For input node `layerId` values, an
+  exact layer ID takes precedence over a matching layer name even when that name
+  uniquely identifies another layer; otherwise a unique layer name is resolved to
+  its layer id.
+- `add_app_parameter` / `set_app_parameters` author project-level reactive controls
+  (`number`, `select`, `boolean`, `date-range`, `aoi`) persisted under `appParameters`.
+
+### Validation, headless rendering, and export
+
+```text
+validate_project(path, strict=False, check_files=False)
+diff_projects(before_path, after_path, image_before=None, image_after=None,
+              tolerance=0.01, channel_threshold=2)
+convert_dataset(input_path, output_path, lon_field=None, lat_field=None,
+                layer_name=None, overwrite=False)
+inspect_dataset(path, layer_name=None, lon_field=None, lat_field=None,
+                sample_rows=5)
+render_project_image(path, out_path=None, width=800, height=600, bbox=None,
+                     fmt=None, overwrite=False)
 export_html(path, out_path, title="GeoLibre Map", width="100%", height="800px",
             app_url=None, layout=None, theme=None, overwrite=False)
 ```
 
-Writes a standalone page that embeds the hosted GeoLibre viewer and injects the
-project into it. Credentials are stripped on the way out. `app_url` is a trust
-boundary — see the SKILL.
+- `validate_project` checks JSON object structure, non-empty layer ids and types
+  (not full project schema validation), inline GeoJSON FeatureCollection
+  structure, coordinate nesting by geometry type, at least two positions per
+  line and four per ring, and finite WGS84 coordinate values (not polygon
+  closure or topology), `derivedFrom` lineage edges and cycles (it does not inspect SQL
+  layers' `derivation.upstreamLayerIds`, so a passing result does not guarantee
+  the full reactive graph is cycle-free), credential leaks, and (with
+  `check_files=True`) local source files within the allowed workspace.
+- `diff_projects` compares two `.geolibre.json` projects structurally (added,
+  removed, and modified layers with feature deltas and changed field names, plus
+  top-level project field changes) and optionally compares two rendered PNG
+  images within `tolerance`. A pixel counts as changed when any channel differs
+  by more than `channel_threshold` (0 to 255, default 2). Pixels that are fully
+  transparent in both images count as unchanged, whatever RGB they store.
+  Read-only; never exposes raw credential values.
+- `convert_dataset` converts a local vector file inside the workspace between
+  GeoJSON, NDJSON/GeoJSONL, CSV/TSV, GeoParquet, FlatGeobuf, GeoPackage,
+  Shapefile, and KML. Refuses to overwrite an existing destination without
+  `overwrite=True`.
+- `inspect_dataset` inspects a local vector or raster file inside the workspace
+  and returns bounded metadata (format, feature count, CRS, bounds, geometry
+  types, field schema, and up to 20 sample property rows for vector files;
+  dimensions, bands, dtypes, CRS, bounds, nodata, overviews, and COG status for
+  rasters).
+- `render_project_image` renders a headless PNG, SVG, or GeoPDF via the pure-Python
+  renderer; PNG responses include an inline image block alongside metadata.
+  Omitting `out_path` writes the rendered PNG to a temporary file outside the
+  workspace, reads it back, and deletes the temporary directory (it does not
+  write into the workspace, though it does write a temporary file on disk).
+- `export_html` writes a standalone page that embeds the hosted GeoLibre viewer
+  and injects the project into it. Credentials are stripped on the way out.
+  `app_url` is a trust boundary (see the SKILL).
 
 ## Live desktop map
 
@@ -479,6 +603,9 @@ live_list_whitebox_tools(query=None)
 live_run_whitebox_tool(tool_id, parameters=None, timeout_seconds=None)
 live_run_model_builder(graph, timeout_seconds=None)
 live_to_image(out_path=None, overwrite=False)
+live_list_plugins()
+live_set_plugin_active(plugin_id, active)
+live_call_plugin_tool(plugin_id, tool, arguments=None)
 ```
 
 Processing runs in the app, so it is live-only: there is no file tool for it.
@@ -498,14 +625,76 @@ user sketches in the Geo Editor); `live_identify` queries rendered features at
 `(lng, lat)`. `live_to_image` captures the current viewport as a PNG data URL
 or writes a `.png` inside the workspace.
 
+`live_list_plugins` lists installed plugins, whether each is on, and the
+assistant tools of the active ones (the plugin's own tool name, description,
+input schema). `live_set_plugin_active` turns a plugin on or off, as the
+Plugins menu does; only plugins that declare assistant tools, and the change
+is saved with the project. `live_call_plugin_tool` runs one of an active
+plugin's tools with arguments that match its input schema and returns
+`{pluginId, tool, result}`, where `result` is the JSON the tool returned (a
+bare number, boolean or null comes back as a string). Cancelling the call asks
+the app to stop the tool; this is best effort, since the request must reach
+the app within three seconds and the plugin must honour it. These three answer
+only while Settings → Startup → "Allow AI agents to drive the map" is on: the
+Jupyter Notebook relay does not carry them.
+
 `live_set_basemap` takes a catalog name (`liberty`, `bright`, `positron`,
 `dark`, `fiord`) or an `http(s)` style URL. `live_add_geojson` confines a
 local path to the workspace, the same way `add_geojson_layer` does.
 
+## Tool hints
+
+Every tool sends MCP tool annotations, so a client knows what a call does
+before running it. A client may run read tools without asking and stop for
+the user's approval before a destructive one. Each tool is one of four kinds:
+
+- **Read** tools change nothing: `describe_project`, `validate_project`,
+  `diff_projects`, `inspect_dataset`, `show_map`, and the `list_*`, `get_*`,
+  `live_list_*`, and `live_get_*` tools.
+- **Add** tools add something and leave the rest alone, so the same call again
+  adds a second copy: the `add_*_layer` tools, `add_vector_file`,
+  `duplicate_layer`, `add_legend`, and the `live_add_*` and `live_run_*` tools.
+- **Update** tools set or reset display settings in place; most are
+  idempotent (`set_view`, `set_basemap`, `style_layer`, `live_set_view`,
+  `live_set_style`, `live_set_visibility`), except `update_layer` and
+  `move_story_chapter`, which set `idempotentHint` to false.
+- **Destructive** tools can delete something, replace stored content,
+  overwrite a file, or run plugin code: the `remove_*` tools,
+  `live_remove_layer`, `set_plugin_state`, `set_app_parameters`,
+  `set_quick_filters`, `set_layer_derivation`, every tool that takes
+  `overwrite=True`, `live_set_plugin_active`, and `live_call_plugin_tool`.
+
+When an add call times out or its reply is lost, check the current state
+before running it again: `live_list_layers()` for the live map,
+`describe_project()` for project layers and controls, or the project file
+itself for fields `describe_project()` omits (such as `storymap.chapters` for
+`add_story_chapter` and top-level `widgets` for `add_dashboard_widget`). A
+timed-out `live_run_*` call (`live_run_algorithm`, `live_run_whitebox_tool`,
+`live_run_model_builder`) can still be running in the app even if no output
+layer appears in `live_list_layers()` yet, so check for completion in the app
+before retrying to avoid starting a second run. Check `describe_project()`
+before repeating `update_layer` (renaming by display name can match another
+layer case-insensitively on a retry), and inspect `storymap.chapters` in the
+project file before repeating `move_story_chapter` (by index, a retry moves
+whichever chapter is there next). A removal finds its target by id, name, or
+index when it runs, so the same call again can remove the next match: check
+the target state the same way before repeating one. Before a destructive call,
+tell the user
+what it will replace, and prefer the form that keeps data: a new path rather
+than `overwrite=True`, `merge=True` (the default) on `set_layer_metadata`, and
+`only_unclassified=True` (the default) on `prelabel_point_cloud`.
+
+Tools marked open-world reach the network while they run. The other tools that
+take a URL only store it, so a call that succeeds has not checked the URL: the
+app loads it when the project opens.
+
 ## Workspace rules
 
-- Writes are limited to `.json` (projects), `.html`/`.htm` (exports), and `.png`
-  (live map captures). A bare `.json` with no name is refused.
+- Writes are limited to `.json` (projects), `.html`/`.htm` (exports), `.png`
+  (live map captures), `.png`/`.svg`/`.pdf` (headless renders), `.las`/`.laz`
+  (labeled point clouds), and supported vector formats for `convert_dataset`
+  (`.geojson`, `.ndjson`, `.geojsonl`, `.csv`, `.tsv`, `.parquet`,
+  `.geoparquet`, `.fgb`, `.gpkg`, `.shp`, `.kml`). A bare `.json` with no name is refused.
 - Existing files are never replaced without `overwrite=True`.
 - A tool that edits an existing project first checks the file really is one.
 - Reads are capped at 256 MB per project file.

@@ -66,6 +66,14 @@ Configuration:
   organization identity providers in addition to the public CAs bundled with
   `certifi`, for providers behind a private CA (default empty: the public CAs
   only). An unreadable file fails startup.
+- `GEOLIBRE_COLLAB_IDENTITY_SECRET`: secret (at least 32 characters; startup
+  fails otherwise) shared with a live-collaboration
+  relay (its `COLLAB_IDENTITY_SECRET`). When set,
+  `POST /api/collab/identity-token` mints short-lived relay identity tokens for
+  signed-in accounts, so collaboration sessions show who is who and a host can
+  require signed-in participants. Unset (the default) disables the route.
+  `GEOLIBRE_COLLAB_IDENTITY_TTL_SECONDS` sets the token lifetime (default
+  `300`, at most `3600`).
 - `GEOLIBRE_SECRET_KEYS`: comma-separated Fernet keys that encrypt each
   organization identity provider's OIDC `client_secret` at rest. Generate one
   with
@@ -99,11 +107,19 @@ Configuration:
   are refused, because any user who creates an organization chooses its
   provider URLs). An invalid entry fails startup.
 - `GEOLIBRE_MAX_PROJECT_BYTES`, `GEOLIBRE_MAX_THUMBNAIL_BYTES`: upload limits.
-- `GEOLIBRE_MAX_REQUEST_BYTES`: ceiling on any request body (default: six
-  times `GEOLIBRE_MAX_PROJECT_BYTES` plus 1 KiB, the worst-case JSON encoding
-  of a full project). A declared `Content-Length` above it is refused before
-  the body is read; a chunked or HTTP/2 body is counted as it streams and cut
-  off with `413` once it crosses the ceiling.
+- `GEOLIBRE_MAX_REQUEST_BYTES`: optional global ceiling on any request body.
+  When unset, all non-upload endpoints (including JSON API, auth, and SCIM
+  provisioning routes) default to 2 MiB, project upload routes
+  (`POST /api/projects`, `PUT /api/projects/{id}/content`) allow six times
+  `GEOLIBRE_MAX_PROJECT_BYTES` plus 1 KiB (the worst-case JSON encoding of a
+  full project), thumbnail uploads (`PUT /api/projects/{id}/thumbnail`,
+  `PUT /api/groups/{id}/thumbnail`) allow `GEOLIBRE_MAX_THUMBNAIL_BYTES` plus
+  1 KiB, and broker proxy `POST` routes allow at least the broker request body
+  limit. Deployments that send bulk SCIM payloads larger than 2 MiB can raise
+  the ceiling with `GEOLIBRE_MAX_REQUEST_BYTES`. A declared `Content-Length`
+  above the ceiling is refused before the body is read; a chunked or HTTP/2
+  body is counted as it streams and cut off with `413` once it crosses the
+  ceiling.
 - `GEOLIBRE_RATE_LIMIT_AUTH` (default `30/60`) and `GEOLIBRE_RATE_LIMIT_API`
   (default `600/60`): client budgets as `<requests>/<seconds>`, or
   `off`. The first covers the credential routes (`/oauth/authorize`,
@@ -112,9 +128,16 @@ Configuration:
   `/health` and CORS preflights. Over budget answers `429` with
   `Retry-After`. The client is the `X-Forwarded-For` address only behind a
   `GEOLIBRE_TRUSTED_PROXIES` peer. IPv4 clients are counted per address;
-  IPv6 clients share a budget within each /64 subnet. Counters live in each worker process, so
-  several workers or replicas multiply the effective budget. A malformed value
-  fails startup.
+  IPv6 clients share a budget within each /64 subnet. By default counters live
+  in each worker process (`GEOLIBRE_RATE_LIMIT_BACKEND=memory`); for
+  multi-worker or multi-replica deployments set `GEOLIBRE_RATE_LIMIT_BACKEND`
+  to `redis` (with `GEOLIBRE_RATE_LIMIT_REDIS_URL`, optional
+  `GEOLIBRE_RATE_LIMIT_KEY_PREFIX`, and the `redis` extra) or `postgres` (reuses
+  the application database or a dedicated `GEOLIBRE_RATE_LIMIT_POSTGRES_URL`;
+  run `alembic upgrade head` before starting with
+  `GEOLIBRE_SKIP_DDL_CREATE_ALL=1`). Shared backends fail closed (`429`) on
+  backend errors by default; set `GEOLIBRE_RATE_LIMIT_FAIL_OPEN=1` to fail open
+  instead. A malformed value fails startup.
 - `GEOLIBRE_HOST`, `GEOLIBRE_PORT`: bind address and port for the
   `geolibre-server-api` entry point, default `0.0.0.0` and `8000`. Bind to
   `127.0.0.1` when a reverse proxy fronts the service.

@@ -894,7 +894,8 @@ describe("ArcGIS raster, service and media compilation", () => {
       ],
     } as GeoLibreLayer);
     if (filtered.kind !== "feature-service") throw new Error("expected feature-service");
-    // The range quick filter guards its comparison with `["has", field]`.
+    // The range quick filter's blank guard reaches SQL as IS NOT NULL, never as
+    // a comparison with '' that a numeric column would reject.
     assert.equal(
       filtered.definitionExpression,
       "(STATE IN ('TN', 'GA')) AND ((POP IS NOT NULL) AND (POP >= 1000))",
@@ -913,6 +914,30 @@ describe("ArcGIS raster, service and media compilation", () => {
       source: { type: "raster", url: "https://host/arcgis/rest/services/X/ImageServer" },
     };
     assert.equal(compileArcgisLayer(image).kind, "imagery");
+    // A saved rendered image cache must remain tiled on this renderer too.
+    const cachedImage = compileArcgisLayer({
+      ...base,
+      type: "raster",
+      source: {
+        type: "raster",
+        tiles: ["https://host/arcgis/rest/services/X/ImageServer/tile/{z}/{y}/{x}"],
+        tileSize: 256,
+      },
+      sourcePath: "https://host/arcgis/rest/services/X/ImageServer",
+      metadata: {
+        sourceKind: "arcgis-image-service",
+        arcgisLayerType: "image-service",
+        arcgisSourceType: "url",
+        arcgisTiled: true,
+        hasAccessToken: false,
+      },
+    });
+    assert.equal(cachedImage.kind, "web-tile");
+    if (cachedImage.kind !== "web-tile") throw new Error("Expected a rendered cache template");
+    assert.equal(
+      cachedImage.urlTemplate,
+      "https://host/arcgis/rest/services/X/ImageServer/tile/{level}/{row}/{col}",
+    );
     // A hosted tiled imagery layer caches raw LERC values: flagged, or
     // recognized by its ArcGIS Online host when the flag is absent.
     assert.equal(

@@ -187,7 +187,7 @@ See the [Vector Analysis tutorial](../tutorials/vector-analysis.md).
 
 ![The Raster tools dialog, with the tool list at the top and the engine picker above the parameters](https://assets.geolibre.app/images/geolibre-raster-tools.webp)
 
-Every raster tool also offers a **Client (browser)** engine that computes on the loaded raster with no sidecar at all. These computations are supported by the web and mobile runtimes. The engine picker in the dialog shows which engines a tool accepts, and the line beneath it says what the selected one will do. The browser engine follows the sidecar's algorithms (GDAL's warp kernels and output grid for Reproject and Resample, GDAL's rasterization rules for Clip by mask layer and Zonal statistics, ContourPy's marching squares for Contour, the same IDW and kriging pipeline for Interpolation), and a parity test replays sidecar outputs against it. A few inputs stay sidecar-only, and the browser engine says so when it meets them: a Reproject target that is not an EPSG code, Mosaic inputs on different pixel grids, zonal statistics over line zones, and a kriging system that is singular (for example, duplicate sample locations). The Change detection and SAR tools run in the browser only.
+Every raster tool also offers a **Client (browser)** engine that computes on the loaded raster with no sidecar at all. These computations are supported by the web and mobile runtimes. The engine picker in the dialog shows which engines a tool accepts, and the line beneath it says what the selected one will do. The browser engine follows the sidecar's algorithms (GDAL's warp kernels and output grid for Reproject and Resample, GDAL's rasterization rules for Clip by mask layer and Zonal statistics, ContourPy's marching squares for Contour, the same IDW and kriging pipeline for Interpolation), and a parity test replays sidecar outputs against it. A few inputs stay sidecar-only, and the browser engine says so when it meets them: a Reproject target that is not an EPSG code, Mosaic inputs on different pixel grids, zonal statistics over line zones, and a kriging system that is singular (for example, duplicate sample locations). The 3D terrain analysis, Change detection and SAR tools run in the browser only. The browser engine computes on a background thread, so the map stays usable during a long run: the dialog shows a progress bar (counting sun positions for the Building shadows day modes) and a **Cancel** button that stops the run. Reading the inputs before the run and encoding a raster result for the map afterwards still happen on the page.
 
 Browser interpolation also enforces a 200-million-operation work estimate,
 including point/grid comparisons and the kriging dense solve. This can limit a
@@ -206,10 +206,12 @@ Warp and mosaic buffers have a 256 MiB allocation budget that includes
 all bands, warp scanline scratch, and mosaic validity flags. Contouring accepts at most 8 million
 pixels, 10,000 levels, 50 million level/pixel visits, and 250,000 output segments.
 Increase the interval or crop the raster when these limits are reached.
-Warp, polygonization, and contour computation currently run synchronously in
-the browser. Large jobs can pause the interface until computation returns;
-use a smaller input or the sidecar engine for these jobs. Worker execution
-and interruption within the compute loops remain follow-up work.
+Warp, polygonization, and contour computation run on a background thread like
+the other browser tools, so a large job keeps the interface responsive and
+Cancel stops it. Where Web Workers are unavailable the browser engine falls
+back to running inline on the page, which pauses the interface until the
+computation returns and cannot be cancelled mid-run; use a smaller input or the
+sidecar engine there.
 
 Browser polygonization accepts at most 8 million pixels and 250,000 directed
 boundary edges. Noisy classified rasters can reach the edge budget well below
@@ -283,12 +285,37 @@ on mobile; the sidecar engine requires the desktop app and its permission.
 | **Mosaic / merge** | Combine several rasters into one. |
 | **Focal statistics** | Compute a moving-window statistic (mean, min, max, …) over a raster. |
 
+**Spectral index** converts every band to reflectance before it computes the index: reflectance = **Reflectance scale** × pixel value + **Reflectance offset**. Leave them at 1 and 0 when the raster already holds reflectance (0–1). Raw products need both:
+
+| Product | Scale | Offset |
+| --- | --- | --- |
+| Sentinel-2 L1C or L2A, processing baseline 04.00 or later (`N0400` and up in the product name) | 0.0001 | -0.1 |
+| Sentinel-2 L1C or L2A, an earlier processing baseline | 0.0001 | 0 |
+| Landsat Collection 2 Level-2 surface reflectance | 0.0000275 | -0.2 |
+
+ESA introduced processing baseline 04.00 on 25 January 2022 and has used it for every product since, including its reprocessing of the older archive, so a scene acquired before 2022 can carry the offset too: go by the baseline, not the date.
+
+An offset does not cancel in a ratio, so NDVI and the other normalized differences need it as much as EVI and SAVI do. A pixel whose true reflectance is 0.05 in red and 0.40 in near-infrared has an NDVI of 0.778, but computed from the raw values it comes out as 0.538 for Sentinel-2 at baseline 04.00 and 0.412 for Landsat Collection 2.
+
+With a scale other than 1 or an offset other than 0, a pixel that is 0 in every band the index reads comes out as NoData. That pixel is the fill of a raster saved without a NoData value, and the conversion would otherwise give it a valid index: with an offset, NDVI's 0 / 0 becomes 0. A pixel that really is 0 in every band is masked the same way, while a 0 in only some of the bands is still computed. The rule holds whatever NoData value the raster declares, because a raster can hold 0 as fill while it declares another value.
+
+**3D terrain analysis** (browser only)
+
+| Tool | Description |
+| --- | --- |
+| **Cut and fill volume** | Compare an existing surface with a reference: a plane at a fixed elevation, or a second surface on the same pixel grid (a design surface or a later survey). An optional boundary polygon (GeoJSON) limits the comparison to cells whose centres fall inside it and crops the output to it. The log reports the cut, fill, and net volume in cubic metres, the cut, fill, and analysed areas in square metres and hectares, and the deepest cut and fill. The output raster is `existing - reference`: positive cells are cut, negative cells are fill. |
+| **Building shadows and sun hours** | Extrude building footprints (a GeoJSON polygon layer) by a height attribute, or by a storey count times a storey height, and simulate the sun. **Shadows at a date and time** writes 0 for lit ground, 1 for shaded ground, 2 for a lit roof and 3 for a shaded roof. **Hours of direct sun over the day** and **Clear-sky direct insolation over the day** sample the sun every few minutes from midnight to midnight and write hours of sun, or kWh/m² of direct beam on a horizontal surface, per cell. The log reports the sun's azimuth and elevation, the share of shaded ground, the mean on the ground and on roofs, and the best-lit ground cell. |
+
+Cell areas are ground areas. A projected raster's cell size is converted from its linear unit to metres (from the GeoTIFF's unit key or its CRS definition) and then corrected for the projection's own area distortion, measured through its inverse projection on the WGS84 ellipsoid, so UTM's 0.1%, Web Mercator's growth away from the equator, and any false origin or scale factor are all accounted for. A geographic (degree) raster gets a per-row spherical area. A raster with no usable CRS is taken as metres with a warning; if its cells are under 0.1 units, its extent fits longitude and latitude ranges and its origin is away from (0, 0) (an untagged arc-second or arc-minute DEM), the tool stops instead. Choose **Elevation units** when the heights are in feet. On a real Web Mercator DEM the totals agree with a pyproj geodesic area computation over the same cells to within one part in a million.
+
+The sun position follows the NOAA solar calculator (within about 0.05° of NREL's SPA), so enter the local **Date**, **Local time**, and **UTC offset** of the place (for example -4 for US Eastern daylight time). Ground shadows are exact on flat ground: each building's shadow is its footprint plus every wall swept `height / tan(elevation)` away from the sun, which agrees with a Shapely polygon union of the same shadows to within 0.05% of the shaded area. Roofs check their line to the sun across the height grid, so a tall tower shades the lower roofs behind it. The ground is treated as flat, and the insolation counts only clear-sky direct sun (the Meinel model); diffuse sky light and terrain are not modelled. The output is an EPSG:4326 raster at the requested **Cell size** in metres, extended by the **Ground margin** so shadows have room to fall; a run is capped at four million cells, and a day simulation at 100 million cell-by-sun-position evaluations (use a longer **Time step** or a larger cell size beyond that).
+
 **Change detection** (browser only; the two dates must share a pixel grid)
 
 | Tool | Description |
 | --- | --- |
 | **Band difference** | Compare one band of two dates: difference, percent change, ratio, or log ratio (dB), optionally thresholded into decrease / no change / increase classes. |
-| **NDVI change** | Compute NDVI for both dates from a sensor band preset and map the difference, or classify it into vegetation loss / stable / gain. |
+| **NDVI change** | Compute NDVI for both dates from a sensor band preset and map the difference, or classify it into vegetation loss / stable / gain. Each date is converted to reflectance first with its own scale and offset, which take the values listed under **Spectral index** above. Set them for each image's own product, because the dates can differ: in a Sentinel-2 pair where only the after scene is at processing baseline 04.00 or later, raw values move a stable pixel with red 0.05 and NIR 0.40 from NDVI 0.778 to 0.538, which the default threshold of 0.2 classifies as vegetation loss. A scale of 0.0001 for both dates, with an offset of -0.1 for the after date only, keeps it stable. Once a date is converted, a pixel whose NDVI falls outside -1 to 1 (one band converted to below 0) is NoData rather than a change, and so is a pixel that is 0 in both bands. |
 | **Transition matrix** | Cross-tabulate two land-cover rasters. The log shows the from/to matrix and the output codes each pixel as `from × 10ⁿ + to`. |
 
 **SAR** (browser only)
@@ -340,8 +367,11 @@ The sidecar can also confine conversion inputs and outputs to an allowlist of di
 Coincident stops or incident/facility matches are recorded as point features
 with zero cost, preserving the match without a degenerate route line.
 
-Local graph construction runs on the main thread and accepts at most 250,000
-vertices. Endpoint-to-node and endpoint-to-segment snapping share a 50-million
+Local network runs (graph construction, point placement, and the searches)
+execute on the processing worker, so the map stays responsive, and Cancel
+terminates the worker without adding a result. Where Web Workers are
+unavailable they run on the main thread instead. Graph construction accepts at
+most 250,000 vertices. Endpoint-to-node and endpoint-to-segment snapping share a 50-million
 budget for index visits and candidate checks. Reduce the snap tolerance or
 extract a smaller network if it is exceeded. Point placement also caps index
 storage, cell visits, overflow candidates, and fallback scans at 50 million
@@ -349,8 +379,14 @@ visits per run. Seam-adjacent queries and networks wider than 180 degrees
 currently use a full edge scan for correct wrapped placement, so they can reach
 this work limit with fewer points. Use a smaller local extract for those runs.
 It has a separate 50-million edge/point comparison budget,
-including far or antimeridian selections that use a full edge scan. Searches yield between
-legs or incidents; graph construction itself is synchronous.
+including far or antimeridian selections that use a full edge scan.
+
+Network searches also share a 50-million adjacency-visit allowance across all
+legs, incidents, or service-area groups in one run. Visits count even when an
+edge is already settled or its turn is prohibited, bounding high-degree hubs
+under turn-aware searches. Exceeding the allowance stops the run with an error;
+use a smaller network or selection. The existing state/allocation preflights
+remain in place to bound memory separately.
 
 Service-area polygon buffering accepts at most 1,000 reachable line pieces per
 area and 5,000 per run. An excessive selection returns an error; rerun with
@@ -360,8 +396,11 @@ snap-distance attributes remain in the
 result.
 
 Local multi-stop and closest-facility runs are limited to 50 million node-search
-entries, counted after snapping. This bounds repeated graph-state allocations;
-use fewer stops/incidents or a smaller network extract for larger selections.
+entries, counted after snapping. With turn rules each search tracks every
+direction of every edge rather than every node, about twice the edge count, so
+the same limit admits fewer stops or incidents. This bounds repeated graph-state
+allocations; use fewer stops/incidents or a smaller network extract for larger
+selections.
 
 The same menu also routes over **your own line layer**, entirely in the browser and with no server: trails, pipes, rivers, a road extract, or any other line network. The tool builds a graph from the lines (lines that share a vertex are connected, and line ends within the snap tolerance of another line are joined to it; lines that only cross stay apart, like a bridge over a road). Each edge costs its length in metres, a cost field (the cost of traversing the whole feature, spread over it by length), or the travel time in minutes from a speed field in km/h. An optional one-way field accepts the OSM (`yes`, `-1`, `no`) and Esri (`FT`, `TF`, `B`, `N`) conventions. Points are attached at the closest spot on the nearest line, and each result records how far it was moved (`*_snap_m`).
 
@@ -370,6 +409,14 @@ The same menu also routes over **your own line layer**, entirely in the browser 
 | **Shortest path (local network)** | Route through stops in order (or sorted by a field) with A\* or Dijkstra. Each leg records its cost and length. |
 | **Closest facility (local network)** | For each incident, the k nearest facilities by network cost, with an optional cost limit and travel direction, drawn as ranked routes. |
 | **Service area (local network)** | The parts of the network reachable from facilities within each cost break, clipped partway along edges, as lines and optionally as polygons buffered by a trim width. Facilities can share one area per break or get their own. |
+
+Set **Turn rules** to *Turn restrictions and costs* to make turns matter. All three local tools accept the same rules, and with turn rules left at *None* routes are exactly as before.
+
+- **Turn table**: any layer with one row per turn (its geometry is ignored). The *from-line* and *to-line* fields name network lines by the value of the *network line id field*, such as OSM way ids. A row applies wherever the two lines meet, so give each line its own id. Without a *turn cost field* every row prohibits its turn; with one, a number adds that cost and a blank, negative, or non-numeric value prohibits the turn. When rows repeat a pair, the larger cost wins. The log reports matched, prohibited, and unmatched rows.
+- **Left and right turn costs** are added at junctions where three or more edges meet, when the route bends by more than 30 degrees. Bends along a single road are free.
+- **U-turns** (reversing along the edge just traveled) can be allowed anywhere, only at junctions and dead ends, only at dead ends, or never, with an optional cost each. Each leg of a route starts fresh at its stop, so a route can still reverse direction at a stop.
+
+Turn costs are in the edge cost unit (metres, cost-field units, or minutes), are included in each result's `cost`, and count toward service-area breaks.
 
 ### Spatial Statistics
 

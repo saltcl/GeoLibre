@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pathlib
+import re
 from typing import Any
 
 import pytest
@@ -115,6 +117,50 @@ def test_zarr_selector_rejects_nonfinite_values(value):
         _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", selector={"time": value})
 
 
+@pytest.mark.parametrize(
+    "value",
+    [{"selected": 6, "type": "index"}, {"selected": "prec", "type": "value"}, {"selected": 7.5}],
+)
+def test_zarr_selector_accepts_explicit_form(value):
+    """Save an explicit index or coordinate value as given."""
+    layer = _project.zarr_layer(
+        "Cube", "https://example.com/a.zarr", "tas", selector={"month": value}
+    )
+    assert layer["source"]["selector"] == {"month": value}
+
+
+def test_zarr_selector_is_copied():
+    """Keep a saved selector apart from the caller's own entries."""
+    entry = {"selected": 0, "type": "index"}
+    layer = _project.zarr_layer(
+        "Cube", "https://example.com/a.zarr", "tas", selector={"time": entry}
+    )
+    entry["selected"] = 5
+    for part in ("source", "metadata"):
+        assert layer[part]["selector"] == {"time": {"selected": 0, "type": "index"}}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {},
+        {"selected": -1, "type": "index"},
+        {"selected": "a", "type": "index"},
+        True,
+        {"selected": True, "type": "index"},
+        {"selected": True, "type": "value"},
+        {"selected": float("nan")},
+        {"selected": 1, "type": "nearest"},
+        {"selected": {"selected": 1}},
+        {"selected": 1, "extra": 2},
+    ],
+)
+def test_zarr_selector_rejects_malformed_explicit_form(value):
+    """Refuse an explicit entry the app cannot read."""
+    with pytest.raises(ValueError, match="selector"):
+        _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", selector={"month": value})
+
+
 def test_zarr_accepts_explicit_fill_opacity():
     """Allow caller style overrides of the default cube opacity."""
     layer = _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", fillOpacity=0.4)
@@ -199,6 +245,103 @@ def test_wfs_layer_is_a_reference_the_app_fetches_on_open():
     assert inlined["metadata"]["featureCount"] == 1
     with pytest.raises(ValueError, match="type_name"):
         _project.wfs_layer("x", "https://example.com/wfs", " ")
+
+
+def test_wfs_getfeature_infers_pasted_getcapabilities_version_unlike_desktop_form():
+    """Python infers a pasted WFS VERSION when omitted; the desktop form keeps 2.0.0."""
+    endpoint = "https://example.com/wfs?SERVICE=WFS&REQUEST=GetCapabilities&VERSION=1.1.0"
+    url = _project.wfs_getfeature_url(endpoint, "topp:states")
+    lowered = url.lower()
+    for key in ("service=", "request=", "version="):
+        assert lowered.count(key) == 1, key
+    assert "request=GetFeature" in url
+    assert "version=1.1.0" in url
+    assert "typeName=topp%3Astates" in url
+    assert "GetCapabilities" not in url
+
+    explicit_url = _project.wfs_getfeature_url(endpoint, "topp:states", version="2.0.0")
+    assert "version=2.0.0" in explicit_url
+    assert "typeNames=topp%3Astates" in explicit_url
+
+
+def test_wfs_getfeature_preserves_vendor_parameters_and_fragment_in_place():
+    url = _project.wfs_getfeature_url(
+        "https://example.com/wfs?map=%2Fsrv%2Fmap%20one&CQL_FILTER=name%3D%27A%27"
+        "&REQUEST=GetCapabilities#panel?tab=wfs",
+        "topp:states",
+    )
+    assert url.startswith(
+        "https://example.com/wfs?map=%2Fsrv%2Fmap%20one&CQL_FILTER=name%3D%27A%27"
+        "&service=WFS&request=GetFeature"
+    )
+    assert url.endswith("#panel?tab=wfs")
+
+
+def test_wfs_getfeature_drops_all_mixed_case_operation_parameters():
+    endpoint = (
+        "https://example.com/wfs?typeName=old&TyPeNaMeS=older&outputFormat=text%2Fxml"
+        "&srsName=EPSG%3A3857&maxFeatures=5&CoUnT=6&BBOX=1%2C2%2C3%2C4"
+        "&resultType=hits&vendor=kept"
+    )
+    url = _project.wfs_getfeature_url(endpoint, "topp:states", max_features=25)
+    lowered = url.lower()
+    assert "typename=old" not in lowered
+    assert "typenames=older" not in lowered
+    assert "text%2fxml" not in lowered
+    assert "epsg%3a3857" not in lowered
+    assert "maxfeatures=" not in lowered
+    assert "bbox=" not in lowered
+    assert "resulttype=" not in lowered
+    assert "vendor=kept" in url
+    assert lowered.count("typenames=") == 1
+    assert lowered.count("outputformat=") == 1
+    assert lowered.count("srsname=") == 1
+    assert lowered.count("count=") == 1
+
+
+def test_wfs_layer_replaces_endpoint_request_in_source_urls():
+    layer = _project.wfs_layer(
+        "States",
+        "https://example.com/wfs?REQUEST=GetCapabilities&vendor=kept",
+        "topp:states",
+    )
+    assert layer["sourcePath"] == layer["source"]["url"]
+    assert layer["sourcePath"].lower().count("request=") == 1
+    assert "request=GetFeature" in layer["sourcePath"]
+    assert "GetCapabilities" not in layer["sourcePath"]
+
+
+def test_wfs_getfeature_endpoint_without_query_is_unchanged():
+    assert _project.wfs_getfeature_url("https://example.com/wfs", "topp:states") == (
+        "https://example.com/wfs?service=WFS&request=GetFeature&version=2.0.0"
+        "&typeNames=topp%3Astates&outputFormat=application%2Fjson&srsName=EPSG%3A4326"
+    )
+
+
+def test_wfs_getfeature_drops_percent_and_plus_encoded_operation_keys():
+    url = _project.wfs_getfeature_url(
+        "https://example.com/wfs?%53ERVICE=WFS&%72equest=GetCapabilities&type+Name=x&vendor=kept",
+        "topp:states",
+    )
+    assert "%53ERVICE" not in url
+    assert "%72equest" not in url
+    assert "GetCapabilities" not in url
+    # "type Name" is not an operation key once decoded, so it is kept.
+    assert url.startswith("https://example.com/wfs?type+Name=x&vendor=kept&service=WFS")
+
+
+def test_wfs_operation_keys_match_the_desktop_app():
+    """``_WFS_OPERATION_KEYS`` mirrors ``WFS_OPERATION_PARAMS`` in helpers.ts."""
+    ts_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "apps/geolibre-desktop/src/components/layout/add-data/helpers.ts"
+    )
+    if not ts_path.exists():
+        pytest.skip("frontend source not present in this checkout")
+    source = ts_path.read_text(encoding="utf-8")
+    literal = re.search(r"const WFS_OPERATION_PARAMS\b[^=]*= new Set\(\[([^\]]*)\]\)", source)
+    assert literal, "WFS_OPERATION_PARAMS literal not found in helpers.ts"
+    assert set(re.findall(r'"([^"]+)"', literal.group(1))) == set(_project._WFS_OPERATION_KEYS)
 
 
 def test_arcgis_map_service_draws_export_tiles():
@@ -339,8 +482,7 @@ def test_zarr_layer_matches_the_restorable_record():
 @pytest.mark.parametrize(
     ("url", "kwargs", "match"),
     [
-        ("https://example.com/repo#icechunk=main", {}, "Icechunk"),
-        ("local-zarr:abc", {}, "Icechunk"),
+        ("local-zarr:abc", {}, "local"),
         ("ftp://example.com/x.zarr", {}, "url"),
         ("https://example.com/x.zarr", {"clim": [5, 1]}, "clim"),
         ("https://example.com/x.zarr", {"selector": {"time": [1]}}, "selector"),
@@ -350,6 +492,120 @@ def test_zarr_layer_matches_the_restorable_record():
 def test_zarr_layer_rejects_what_the_app_cannot_reopen(url, kwargs, match):
     with pytest.raises(ValueError, match=match):
         _project.zarr_layer("x", url, "v", **kwargs)
+
+
+@pytest.mark.parametrize("branch", ["main", "release/2026 #1+literal%"])
+def test_icechunk_layer_retains_its_branch_and_zarr_options(branch):
+    """Retain a public repository branch in the existing project URL contract.
+
+    Args:
+        branch: A branch name including characters requiring URL encoding.
+    """
+    from urllib.parse import quote
+
+    layer = _project.zarr_layer(
+        "Repository",
+        "https://example.com/repo",
+        "temperature",
+        icechunk_branch=branch,
+        selector={"time": 2},
+        clim=[-10, 30],
+        spatial_dimensions={"lat": "latitude", "lon": "longitude"},
+        fillOpacity=0.4,
+    )
+    expected = "https://example.com/repo#icechunk=" + quote(branch, safe="")
+    assert layer["source"]["url"] == expected
+    assert layer["sourcePath"] == expected
+    assert layer["source"]["selector"] == {"time": 2}
+    assert layer["source"]["spatialDimensions"] == {"lat": "latitude", "lon": "longitude"}
+    assert layer["style"]["fillOpacity"] == 0.4
+    restored = _project.zarr_layer("Reopened", expected, "temperature")
+    assert restored["source"]["url"] == expected
+
+
+@pytest.mark.parametrize(
+    "url,branch",
+    [
+        ("https://example.com/repo", ""),
+        ("https://example.com/repo", "  "),
+        ("https://example.com/repo", 3),
+        ("https://example.com/repo#icechunk=", None),
+        ("https://example.com/repo#icechunk=%FF", None),
+        ("https://example.com/repo#icechunk=%ZZ", None),
+        ("https://example.com/repo#icechunk=main", "different"),
+        ("s3://bucket/repo", "main"),
+    ],
+)
+def test_icechunk_layer_rejects_invalid_branch_definitions(url, branch):
+    """Reject saved definitions the repository reader cannot reopen.
+
+    Args:
+        url: Repository URL or encoded saved definition.
+        branch: Explicit branch override.
+    """
+    with pytest.raises(ValueError, match="[Ii]cechunk"):
+        _project.zarr_layer("Repository", url, "temperature", icechunk_branch=branch)
+
+
+def test_map_icechunk_layer_saves_and_reloads_its_definition(monkeypatch, tmp_path):
+    """Save the Map-authored repository with the same branch and selector.
+
+    Args:
+        monkeypatch: Test fixture replacing only the bundled app server.
+        tmp_path: Directory for the saved project.
+    """
+    monkeypatch.setattr(gmod, "serve_app", lambda *_a, **_k: "http://127.0.0.1:0/")
+    m = Map()
+    layer_id = m.add_zarr(
+        "https://example.com/repo",
+        "temperature",
+        icechunk_branch="release/v1",
+        selector={"time": 2},
+    )
+    path = tmp_path / "icechunk.geolibre.json"
+    m.save_project(str(path))
+    saved = json.loads(path.read_text())
+    layer = next(layer for layer in saved["layers"] if layer["id"] == layer_id)
+    assert layer["source"]["url"] == "https://example.com/repo#icechunk=release%2Fv1"
+    assert layer["source"]["selector"] == {"time": 2}
+
+
+def test_mcp_icechunk_layer_authors_and_rejects_atomically(server, tmp_path):
+    """Use the same builder and preserve the project after invalid authoring.
+
+    Args:
+        server: Real MCP server using the confined test workspace.
+        tmp_path: Directory holding the saved project.
+    """
+    path = tmp_path / "icechunk.geolibre.json"
+    _call(server, "create_project", path=str(path), name="Icechunk")
+    _call(
+        server,
+        "add_zarr_layer",
+        path=str(path),
+        name="Repository",
+        url="https://example.com/repo",
+        variable="temperature",
+        icechunk_branch="main",
+        selector={"time": 1},
+    )
+    before = path.read_bytes()
+    saved = json.loads(path.read_text())
+    assert saved["layers"][0]["source"]["url"] == "https://example.com/repo#icechunk=main"
+    assert saved["layers"][0]["source"]["selector"] == {"time": 1}
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match="icechunk_branch"):
+        _call(
+            server,
+            "add_zarr_layer",
+            path=str(path),
+            name="Invalid",
+            url="https://example.com/repo",
+            variable="temperature",
+            icechunk_branch="",
+        )
+    assert path.read_bytes() == before
 
 
 def test_video_layer_records_the_form_urls():

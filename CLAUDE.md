@@ -8,7 +8,7 @@ GeoLibre is a single **npm workspaces monorepo** (`apps/*`, `packages/*`,
 `workers/*`) plus two non-npm components: a Python FastAPI sidecar
 (`backend/geolibre_server`) and a separate Python package (`python/`, the
 `geolibre` Jupyter anywidget). One `npm install` at the root wires up every JS
-workspace. Use **npm** (the repo tracks `package-lock.json`), Node **22+**.
+workspace. Use **npm** (the repo tracks `package-lock.json`), Node **22.19+**.
 
 The same React app ships three ways: native desktop via **Tauri v2**
 (`apps/geolibre-desktop/src-tauri`), a browser web build served by nginx
@@ -126,7 +126,7 @@ use a custom MapLibre protocol backed by Tauri commands.
 
 **MCP server** (`python/src/geolibre/mcp/`, the `geolibre-mcp` console script):
 a headless stdio MCP server that authors `.geolibre.json` files. It is layered so
-nothing duplicates: `project.py` *builds* pieces (a layer, a plugin-state blob),
+nothing duplicates: the `project/` package *builds* pieces (a layer, a plugin-state blob),
 `authoring.py` *applies* them to a whole project (add/remove/restyle a layer,
 move the camera, compose the legend/colorbar/swipe controls), and both `Map` and
 the MCP tools delegate to `authoring.py`. `server.py` is the only module that

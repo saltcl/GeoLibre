@@ -94,19 +94,29 @@ Deployment protections remain the operator's responsibility:
   Suppress authorization request query strings, callback `Location` headers,
   and callback request query strings at the web ingress in proxy, WAF, and
   load-balancer logs.
-- **A request-size limit.** The server rejects a body over
-  `GEOLIBRE_MAX_REQUEST_BYTES` (default six times the project limit plus
-  1 KiB): an oversized declared `Content-Length` before reading the body, and a
-  chunked or HTTP/2 body as soon as the streamed bytes cross the ceiling.
-  Capping request size at the proxy as well keeps oversized uploads off the
-  application workers entirely.
+- **A request-size limit.** When `GEOLIBRE_MAX_REQUEST_BYTES` is unset,
+  non-upload routes (including JSON API, auth, and SCIM provisioning endpoints)
+  default to 2 MiB, project uploads (`POST /api/projects`,
+  `PUT /api/projects/{id}/content`) allow six times
+  `GEOLIBRE_MAX_PROJECT_BYTES` plus 1 KiB, thumbnail uploads
+  (`PUT /api/projects/{id}/thumbnail`, `PUT /api/groups/{id}/thumbnail`) allow
+  `GEOLIBRE_MAX_THUMBNAIL_BYTES` plus 1 KiB, and broker proxy `POST` routes
+  allow at least the broker request body limit. Setting
+  `GEOLIBRE_MAX_REQUEST_BYTES` overrides all routes globally. An oversized
+  declared `Content-Length` is refused before reading the body, and a chunked
+  or HTTP/2 body is cut off with `413` as soon as the streamed bytes cross the
+  ceiling. Capping request size at the proxy as well keeps oversized uploads
+  off the application workers entirely.
 - **The secret encryption key.** Set `GEOLIBRE_SECRET_KEYS` (comma-separated
   Fernet keys; see `backend/geolibre_server_api/README.md`) before configuring
-  organization single sign-on, including with the default localhost public URL.
-  Store it apart from the database and its backups; losing it means re-entering every
-  identity provider's client secret. An explicit
-  `GEOLIBRE_ALLOW_PLAINTEXT_SECRETS=1` opt-out is available only for loopback
-  development servers that are not publicly reachable.
+  organization single sign-on or upgrading a server that has account TOTP MFA
+  enrollments (including running `alembic upgrade head`), even with the default
+  localhost public URL. Store it apart from the database and its backups; losing
+  it means re-entering every identity provider's client secret and re-enrolling
+  TOTP MFA. Note that downgrading Alembic revision `0006_security_policy_upgrades`
+  decrypts stored TOTP seeds back to plaintext at rest so older server releases
+  can read them. An explicit `GEOLIBRE_ALLOW_PLAINTEXT_SECRETS=1` opt-out is
+  available only for loopback development servers that are not publicly reachable.
 - **Database pooling and schema migrations.** For PostgreSQL and other
   non-SQLite databases, the SQLAlchemy pool defaults to `GEOLIBRE_DB_POOL_SIZE=10`,
   `GEOLIBRE_DB_MAX_OVERFLOW=20` (up to 30 connections per worker process), and
@@ -241,6 +251,26 @@ An identity provider may create accounts without a username. Project creation
 for such an account must return `400` with an error containing the stable,
 case-insensitive sentinel text `username required`. Existing clients recognize
 that phrase and direct the user to account settings.
+
+### `POST /api/collab/identity-token`
+
+Mints a short-lived credential that a GeoLibre live-collaboration relay
+accepts as the joiner's `identityToken` (see
+[Signed-in identity](collaboration.md#signed-in-identity-optional)). Requires a
+credential with `write:projects`; answers `404` with
+`{"error": "collaboration identity is not configured"}` unless the server has
+`GEOLIBRE_COLLAB_IDENTITY_SECRET` (at least 32 characters), which must equal the relay's
+`COLLAB_IDENTITY_SECRET`. Responses are `Cache-Control: no-store`.
+
+```json
+{"token": "<payload>.<signature>", "provider": "geolibre", "expiresAt": "2026-08-03T12:05:00Z"}
+```
+
+The token is `base64url(payload).base64url(HMAC-SHA256(secret, base64url(payload)))`
+with claims `{provider: "geolibre", userId, username, exp}`. It lives
+`GEOLIBRE_COLLAB_IDENTITY_TTL_SECONDS` (default 300, at most 3600), so the
+relay never holds the account's access token and needs no call back to this
+server to check it.
 
 ### Session and personal-token management
 
@@ -540,18 +570,43 @@ duration. Password length is never below 8.
 ### `POST /api/account/password`
 
 Unauthenticated. Body:
-`{"username":"ada","currentPassword":"...","newPassword":"..."}` (new password
-up to 1024 characters). Works even when the current password has expired.
+`{"username":"ada","currentPassword":"...","newPassword":"...","totpCode":"..."}`
+(new password up to 1024 characters; `totpCode` is optional unless TOTP MFA is
+enabled on the account, in which case a current 6-digit TOTP code or single-use
+backup code is required). Works even when the current password has expired.
 Response: `204`.
 
 | Status | `error` |
 | --- | --- |
 | 401 | `invalid username or password` |
 | 401 | `account temporarily locked` |
+| 401 | `mfa_required` |
+| 401 | `invalid_mfa_code` |
 | 403 | `single sign-on required` |
 | 422 | `new password must differ from the current password` |
 | 422 | `password must be at least <n> characters` |
 | 422 | `password must use at least <n> of: lowercase, uppercase, digits, symbols` |
+
+### Account TOTP MFA (`/api/account/mfa/totp`)
+
+- `GET /api/account/mfa/totp` returns the caller's TOTP status (`enabled`,
+  `confirmedAt`, `backupCodesRemaining`).
+- `POST /api/account/mfa/totp/enroll`, `POST /api/account/mfa/totp/confirm`,
+  and `DELETE /api/account/mfa/totp` require a token holding `write:projects`
+  or `manage:sessions` plus a verified authentication timestamp within 5 minutes
+  (tightened to the organization's `adminReauthSeconds` for organization
+  administrators); stale or unattested credentials receive `401
+  {"error":"reauthentication_required"}` with `WWW-Authenticate: Bearer
+  error="insufficient_user_authentication", max_age="<seconds>"`. OIDC SSO
+  sessions whose identity provider omitted `auth_time` must complete step-up
+  re-authentication via `/oauth/authorize?max_age=<seconds>` so the provider
+  attests `auth_time`. Trusted-proxy sign-ins do not carry an attested
+  authentication timestamp and therefore cannot mutate local TOTP MFA state.
+- `POST /api/account/mfa/totp/enroll` returns `503` when `GEOLIBRE_SECRET_KEYS`
+  is required but not configured. Stored TOTP secrets are encrypted at rest with
+  Fernet under `GEOLIBRE_SECRET_KEYS`, except on loopback development servers
+  that explicitly opt out with `GEOLIBRE_ALLOW_PLAINTEXT_SECRETS=1` and no key
+  configured (see "The secret encryption key" above).
 
 ### Organization identity provider
 
@@ -1428,6 +1483,361 @@ tokens. `manage:sessions` authorizes only the session-management routes
 documented above. It is exclusive to OAuth consent, never available to
 personal tokens; it grants no project read or write access. `admin:org`
 remains reserved and is rejected.
+
+## Credential broker
+
+Shared and embedded projects must never carry service credentials. A compatible
+server may implement the credential broker so authors register an upstream key
+once and point shared project layers at an opaque `/broker/:id` URL instead of
+exposing secrets to viewers.
+
+### Management endpoints
+
+Management routes require authentication (`read:projects` for reads,
+`write:projects` for mutations). Secrets are encrypted at rest
+(`GEOLIBRE_SECRET_KEYS` on the reference server; `BROKER_ENCRYPTION_KEY` on
+`share.geolibre.app`), never returned after creation, and erased on revocation.
+
+| Method | Path | Scope | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/broker/credentials` | `read:projects` | List the caller's registrations with current-month usage and status (supports `limit` 1..200, default 100, and `offset`, active first then newest first; advance `offset` until a short or empty page to read all history) |
+| `POST` | `/api/broker/credentials` | `write:projects` | Register an upstream credential and receive an opaque `brokerUrl` |
+| `GET` | `/api/broker/credentials/:id` | `read:projects` | Fetch one registration and its usage (owner only) |
+| `PATCH` | `/api/broker/credentials/:id` | `write:projects` | Update label, origins, methods, limits, expiry, or rotate the secret |
+| `DELETE` | `/api/broker/credentials/:id` | `write:projects` | Revoke the registration and erase its stored secret |
+
+`POST /api/broker/credentials` accepts:
+
+- `name` (1 to 100 characters)
+- `upstreamBaseUrl` (public HTTPS URL on default port 443, no userinfo, query,
+  fragment, or path traversal)
+- `authType` (`"header"` or `"query"`), `authName`, optional `authPrefix`, and
+  `credential`
+- `allowedOrigins` (1 to 20 exact browser origins; HTTPS or loopback HTTP)
+- `allowedMethods` (subset of `GET`, `HEAD`, `POST`; defaults to `["GET", "HEAD"]`)
+- `rateLimitPerMinute` (1 to 10,000; default 120)
+- `monthlyCap` (1 to 10,000,000; default 50,000)
+- `expiresAt` (optional future UTC ISO-8601 timestamp)
+
+Each response includes `id`, `brokerUrl`, `usageMonth`, `monthRequests`,
+`totalRequests`, `capReached`, and `status` (`"active"`, `"cap_reached"`,
+`"expired"`, or `"revoked"`).
+
+### Anonymous proxy endpoint
+
+`GET`/`HEAD`/`POST` `/broker/:id` and `/broker/:id/*` execute anonymously on
+behalf of viewers while enforcing:
+
+- exact `Origin` (or `Referer` origin) allowlist match, plus matching `OPTIONS`
+  CORS preflight. Because non-browser clients can forge `Origin` and `Referer`,
+  the allowlist is a browser-side control rather than authentication; the
+  monthly cap and rate limits are the spending guardrails;
+- revocation and expiry checks (`403` with `X-GeoLibre-Broker-Status: revoked`
+  or `expired`);
+- method allowlist (`405` with `X-GeoLibre-Broker-Status: method-denied`);
+- raw-path traversal blocking and upstream host + path-prefix containment;
+- per-IP and per-credential sliding-window per-minute rate limits (`429` with
+  `X-GeoLibre-Broker-Status: rate-limited`, enforced per worker process) and an
+  atomic database-enforced monthly cap (`429` with
+  `X-GeoLibre-Broker-Status: cap-reached` and `X-GeoLibre-Broker-Remaining: 0`);
+- stripped client credentials (`Authorization`, `Cookie`, `Origin`, `Referer`),
+  stripped `Connection`-nominated hop-by-hop headers, stripped upstream
+  `Set-Cookie` / `WWW-Authenticate` / `Cache-Control` / broker status headers,
+  and hardened `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`
+  response headers;
+- manual redirect following (max 5 hops) that rejects any redirect leaving the
+  registered upstream host or path prefix (`502` with
+  `X-GeoLibre-Broker-Status: redirect-blocked`) and re-checks method allowlist
+  when `303` converts `POST` to `GET`.
+
+## Saved view definitions (sidecar PostGIS)
+
+For PostGIS layers served per request through the Python sidecar
+(`backend/geolibre_server`), operators can publish **saved view definitions**
+stored strictly on the server via `GEOLIBRE_SAVED_VIEWS_FILE` (a mounted JSON
+file) or `GEOLIBRE_SAVED_VIEWS` (inline JSON). Clients reference a view by name
+(stored in `layer.capabilities.view`) and receive non-authoritative display
+metadata (`filter_summary`, `fields`, `own_features_only`, `capabilities`), so
+the UI reports active restrictions honestly while client-side edits cannot
+widen or bypass server enforcement.
+
+### Configuration schema
+
+```json
+{
+  "require_view": false,
+  "require_view_for_tables": ["public.parcels", "public.field_reports"],
+  "views": [
+    {
+      "name": "knox-public",
+      "label": "Knox County (Public Parcels)",
+      "description": "Public parcel records in Knox County without private owner fields.",
+      "schema_name": "public",
+      "table": "parcels",
+      "geometry_column": "geom",
+      "where": {
+        "op": "and",
+        "conditions": [
+          { "field": "county", "op": "eq", "value": "Knox" },
+          { "field": "status", "op": "in", "value": ["active", "pending"] },
+          { "field": "archived_at", "op": "is_null" }
+        ]
+      },
+      "spatial_filter": {
+        "bbox": [-84.25, 35.80, -83.70, 36.15]
+      },
+      "fields": ["id", "county", "status", "acreage"],
+      "capabilities": { "create": false, "update": false, "delete": false }
+    },
+    {
+      "name": "field-reports-mine",
+      "label": "My Field Reports",
+      "schema_name": "public",
+      "table": "field_reports",
+      "own_features_only": true,
+      "creator_column": "created_by",
+      "allowed_roles": ["field_editor", "supervisor", "admin"],
+      "exempt_roles": ["supervisor", "admin"],
+      "where": { "field": "status", "op": "neq", "value": "archived" },
+      "spatial_filter": {
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [[[-84.2, 35.8], [-83.7, 35.8], [-83.7, 36.1], [-84.2, 36.1], [-84.2, 35.8]]]
+        }
+      }
+    }
+  ]
+}
+```
+
+- **Structured `where` predicates:** Supports recursive `and`, `or`, `not`
+  combinators and leaf operators `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`,
+  `not_in`, `like`, `ilike`, `is_null`, and `is_not_null`. Every column is
+  validated against `information_schema.columns` and quoted with
+  `psycopg.sql.Identifier`; every value is bound as a query parameter (`%s`).
+  Raw client SQL is never accepted or concatenated.
+- **Spatial predicates (`spatial_filter`):** Accepts a WGS84 `bbox`
+  (`[min_x, min_y, max_x, max_y]`) and/or a WGS84 GeoJSON `Polygon` or
+  `MultiPolygon` (`geometry`), compiled with parameterized `ST_Intersects`
+  and `ST_Transform` into the table's stored SRID. When `geometry_column` is
+  omitted on a spatial view, the server binds the predicate to the table's
+  catalog-default geometry column and rejects request overrides targeting a
+  different geometry column with HTTP 403 on both read and write.
+- **Field allowlist (`fields`):** Restricts both returned properties on
+  `/postgis/read` and writable columns on `/postgis/write` (writes referencing
+  disallowed table columns fail with HTTP 403). Views whose `fields` omit the
+  table's primary key are reported as read-only (`create`/`update`/`delete` set
+  to `false`) and rejected on `/postgis/write` with HTTP 403. Optimistic
+  concurrency row tokens for field-restricted views use a server-keyed
+  HMAC-SHA256 (`GEOLIBRE_ROW_HASH_SECRET`, falling back to a server-only
+  ephemeral process key) so hidden low-entropy columns cannot be guessed
+  offline from `row_hashes`. Multi-worker or multi-replica deployments, as well
+  as deployments where optimistic-concurrency or offline-outbox saves must
+  survive sidecar restarts, **must** configure `GEOLIBRE_ROW_HASH_SECRET` to
+  the same stable value on every process (otherwise tokens generated by one
+  process will fail with HTTP 409 on another process or after restart).
+- **Required-view enforcement (`require_view`, `require_view_for_tables`):**
+  By default (`require_view: false`), saved view enforcement is opt-in per
+  request, so a request omitting `view_name` reads or writes the full table.
+  Operators who require every request to go through a saved view must set
+  `require_view: true`, list protected tables in `require_view_for_tables`, or
+  set `GEOLIBRE_POSTGIS_REQUIRE_VIEW=1`.
+- **Capabilities (`capabilities`):** Accepts only server-enforced operation
+  flags (`query`, `create`, `update`, `delete`), intersected with any
+  client-supplied capability hints so server `false` restrictions always win.
+  `export` is a client/project-sharing capability rather than a server-enforced
+  saved-view flag because `/postgis/read` serves features for rendering.
+- **Caller view authorization (`allowed_roles`, `allowed_users`):** Optional
+  allowlists binding a saved view to authenticated callers holding a listed
+  role or exact username. When either is set, unauthenticated callers receive
+  HTTP 401 and unauthorized callers receive HTTP 403 on `/postgis/read` and
+  `/postgis/write`, while `/postgis/views` omits restricted views and
+  `/postgis/views/{view_name}` returns HTTP 404 to unauthorized callers so view
+  names cannot be enumerated. Note that `allowed_roles` and `allowed_users`
+  gate only that saved view and do not block direct unfiltered table access on
+  their own; operators must also enable `require_view`,
+  `require_view_for_tables`, or `GEOLIBRE_POSTGIS_REQUIRE_VIEW=1` so clients
+  cannot omit `view_name` or widen access by editing `capabilities.view` in a
+  project file.
+- **Own-features-only mode (`own_features_only`):** Resolves to
+  `creator_column = <authenticated caller>` (default `created_by`, matching
+  GeoLibre's editor tracking column). Callers holding any role in `exempt_roles`
+  bypass only the creator filter while remaining subject to `where`,
+  `spatial_filter`, `fields`, and `capabilities`. Unauthenticated callers
+  receive HTTP 401. On `/postgis/write`, non-exempt callers cannot spoof or
+  alter `creator_column`, and new rows are stamped server-side with the
+  authenticated caller.
+- **Write compliance and rollback:** Every `UPDATE`, `INSERT`, and `DELETE`
+  on `/postgis/write` executes inside a single transaction constrained by the
+  view predicate. Targeting a primary key outside the view or writing a row
+  whose resulting attributes or geometry fail the view predicate raises
+  HTTP 403 and rolls the transaction back.
+- **Caller identity:** Configure `GEOLIBRE_IDENTITY_JWT_SECRET` (HS256 JWT in
+  `X-GeoLibre-Identity-Token`, with optional `GEOLIBRE_IDENTITY_JWT_ISSUER` and
+  `GEOLIBRE_IDENTITY_JWT_AUDIENCE`), or opt into trusted reverse-proxy header
+  mode by setting `GEOLIBRE_TRUST_IDENTITY_HEADERS=1` behind an authenticating
+  gateway (Docker's `entrypoint.sh` enables this automatically when
+  `GEOLIBRE_TRUSTED_USER_HEADER` is set and JWT mode is off). When neither mode
+  is enabled, unsigned `X-GeoLibre-User` and `X-GeoLibre-Roles` headers are
+  ignored (fail closed). For `GEOLIBRE_TRUSTED_USER_HEADER` and
+  `GEOLIBRE_TRUSTED_ROLES_HEADER`: use hyphenated header names without
+  underscores (nginx drops underscored headers by default), ensure clients
+  cannot reach nginx directly without passing through the authenticating
+  gateway, and configure the gateway to unconditionally overwrite the
+  configured roles header on every request (sending an empty value when the
+  user has no roles).
+
+### Sidecar endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/postgis/views` | List non-authoritative saved view summaries accessible to the current caller (optional `schema_name`, `table` query filters; omits `exempt_roles`) plus effective `require_view` and `require_view_for_tables`. |
+| `GET` | `/postgis/views/{view_name}` | Return non-authoritative metadata for one saved view (enforcing `allowed_roles` / `allowed_users`). |
+| `POST` | `/postgis/read` | Accepts optional `view_name`. Enforces view predicates, caller authorization, field allowlist, and `query` capability, and returns `view` summary metadata in the response. |
+| `POST` | `/postgis/write` | Accepts optional `view_name`. Enforces view predicates, caller authorization, field allowlist (rejecting PK-excluded views), server capabilities, own-features creator ownership, and post-write view compliance inside one transaction. |
+
+### Scope, DSN boundary, and Martin distinction
+
+Saved view definitions apply only to server-backed per-request endpoints.
+Client-resident layers (local files, embedded GeoJSON, COG, PMTiles, MBTiles,
+Zarr, DuckDB/SQL queries) cannot be subset securely by a client-side filter;
+publish physically derived subsets for those layers instead. For Martin vector
+tiles, create a dedicated PostgreSQL `VIEW` or `ST_AsMVT` function rather than
+relying on sidecar runtime predicates. Note also that `/postgis/read` and
+`/postgis/write` currently accept the libpq connection string from the client
+and hold no database credentials on the server, so saved views are not a
+security boundary against a caller who holds a direct database DSN; enforce
+PostgreSQL roles and grants for untrusted credential holders.
+
+## Group deployment policies
+
+Organizations can assign complete `deployment.json` (version 1) policies to
+organization-owned GeoLibre groups so different user groups (for example
+Viewers versus Analysts) receive tailored plugin, interface, capability,
+data-source, and curated service-catalog configurations after signing in to the
+projects server.
+
+### Admin endpoints
+
+All admin endpoints require organization administrator permission (honoring the
+organization's admin IP allowlist and re-authentication window), return
+`Cache-Control: private, no-store`, and record audit events on mutations.
+Policies are validated strictly against `schema/deployment.schema.json` (version
+1) plus additional group-policy security rules:
+
+- Invalid policies submitted through `PUT` or `PATCH` are rejected with `422`.
+  If a stored database row fails validation on read (`GET` admin endpoints or
+  `GET /api/deployment-policy/effective`), the server fails closed with `500`
+  rather than serving invalid policy data or silently falling through to a
+  lower-priority group; administrators can replace or remove the row with `PUT`
+  or `DELETE`.
+- `plugins.fileAccess` is rejected (`422`) because local filesystem allowlists
+  are only honoured from machine-wide desktop `deployment.json` files.
+- `sharing.shareUrl` may only be `"off"` (`422` for any URL) so group policies
+  cannot redirect member credentials to another projects host.
+- URL fields beyond the base v1 schema undergo stricter checks: `https://` (or
+  `wss://` for `sharing.collabUrl`) is required, plain `http://`/`ws://` is
+  limited to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`), and embedded
+  credentials, invalid host authorities/ports, whitespace, and disallowed query
+  or fragment strings are rejected with `422` (for example,
+  `geolens.url: "http://geolens.internal"` and
+  `plugins.registryUrl: "http://plugins.internal/registry.json"` are rejected).
+- Catalog numeric field values must be finite and, when integral, within the
+  JavaScript safe-integer range (`±(2^53 - 1)`).
+
+> **Important (complete policy replacement and plugin trust boundary):** A
+> matched group policy replaces the client's startup `deployment.json` as a
+> complete document rather than merging with it. Any startup IT restrictions
+> (`plugins.blocked`, `plugins.allowed`, `plugins.sideload: false`,
+> `services.builtins: false`, or explicit `capabilities`) must be repeated in
+> every group policy where they should remain in effect (except
+> `plugins.fileAccess`, which is always rejected; `sharing.shareUrl`, which
+> only permits `"off"`; and omitted `capabilities`, which retains the startup
+> list). Setting `plugins.registryUrl` or `plugins.sideload: true` allows
+> third-party plugin code to be fetched and executed in members' clients, so
+> treat group-policy administration as a trusted operator capability.
+
+| Method | Path | Scope | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/organizations/:id/deployment-policies` | `admin:org` or `read:projects` | List all group deployment policies in the organization, ordered by descending `priority`, then ascending `groupId` |
+| `GET` | `/api/organizations/:id/groups/:groupId/deployment-policy` | `admin:org` or `read:projects` | Fetch the deployment policy assigned to one group in the organization (`404` if none is assigned or the group is not in the organization) |
+| `PUT` | `/api/organizations/:id/groups/:groupId/deployment-policy` | `admin:org` or `write:projects` | Assign or replace a group's complete deployment policy and integer `priority` (`-1000000` to `1000000`, default `0`) |
+| `PATCH` | `/api/organizations/:id/groups/:groupId/deployment-policy` | `admin:org` or `write:projects` | Update `priority` and/or `policy` on an existing assignment (`404` if none exists) |
+| `DELETE` | `/api/organizations/:id/groups/:groupId/deployment-policy` | `admin:org` or `write:projects` | Remove the group's deployment policy assignment (`204`, idempotent) |
+
+Example `PUT /api/organizations/:id/groups/:groupId/deployment-policy` body:
+
+```json
+{
+  "priority": 100,
+  "policy": {
+    "version": 1,
+    "capabilities": ["data:add"],
+    "interface": {
+      "enabled": true,
+      "level": "beginner",
+      "lock": true,
+      "hiddenDataSources": ["postgres", "arcgis"],
+      "hiddenMenus": ["processing"]
+    },
+    "plugins": {
+      "allowed": ["acme-viewer"],
+      "sideload": false
+    },
+    "services": {
+      "builtins": false,
+      "catalog": [
+        {
+          "id": "city-wms",
+          "name": "City WMS",
+          "kind": "wms",
+          "fields": { "endpoint": "https://maps.example.com/wms" }
+        }
+      ]
+    }
+  }
+}
+```
+
+### Effective policy retrieval
+
+`GET /api/deployment-policy/effective` (`read:projects` scope, `Cache-Control: private, no-store`)
+resolves the signed-in user's accepted GeoLibre organization and group
+memberships, including memberships populated through OIDC group mappings or
+SCIM (never raw identity-provider claims).
+
+- When multiple assigned groups match, the server selects one complete policy:
+  the group with the highest integer `priority`, breaking ties deterministically
+  by ascending `groupId`. Competing policies are never merged.
+- When no assigned group matches, the endpoint returns `200` with
+  `{"policy": null, "assignment": null}`.
+- When a group matches, the endpoint returns `200` with:
+
+```json
+{
+  "policy": { "version": 1, "capabilities": ["data:add"] },
+  "assignment": {
+    "groupId": "group-uuid",
+    "groupName": "Viewers",
+    "organizationId": "org-uuid",
+    "priority": 100,
+    "updatedAt": "2026-11-30T12:00:00Z"
+  }
+}
+```
+
+### Security boundary
+
+Group deployment policies govern the client experience (UI profile, hidden data
+sources and menus, external plugin controls, capabilities, and service
+catalogs). Hiding a data-source type or removing a catalog entry does not
+authorize access to underlying services or data. Client-side plugin or layout
+restrictions do not replace project permissions and do not alter a Docker
+container's startup-configured nginx route enforcement. Organization
+administrators who configure `plugins.registryUrl`, `sharing.collabUrl`, or
+`sharing.embedOrigins` are trusted to supply safe endpoints for their group
+members; `plugins.registryUrl` can introduce external plugin code that runs in
+the client. `sharing.shareUrl` cannot be redirected to another host.
 
 ## Compatibility
 

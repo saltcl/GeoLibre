@@ -33,6 +33,7 @@ file contents do not change.
 | `basemapVisible`  | boolean | Whether the Background layer is visible                                                                      |
 | `basemapOpacity`  | number  | Background layer opacity from `0` to `1`                                                                     |
 | `blankBackgroundColor` | string \| null | Optional custom colour for the Blank background; `null` uses the theme default                       |
+| `basemapLabelLanguage` | string | Optional language of the basemap's place labels: `"style"` keeps the style's labels, or a BCP-47 tag such as `"it"`; omitted when it follows the interface language (`"auto"`) |
 | `layers`          | array   | Layer definitions (see below)                                                                                |
 | `selectedLayerId` | string \| null | Optional layer selected in the Layers panel when the project was saved; `null` restores no active layer    |
 | `layerGroups`     | array   | Optional Layers-panel folders (`id`, `name`, `parentId`, `collapsed`, `visible`, `opacity`); omitted when empty |
@@ -46,10 +47,12 @@ file contents do not change.
 | `processingHistory` | array | Optional record of processing tool runs (Processing History)                                                 |
 | `obia`            | object  | Optional Object-Based Analysis workbench state: settings, classes, and run provenance (see [Object-Based Analysis](user-guide/obia.md#saving-and-provenance)); omitted until the workbench is used |
 | `widgets`         | array   | Optional Dashboard panel chart widgets (see below); omitted when there are none                              |
+| `appParameters`   | array   | Optional project-level reactive controls (`number`, `select`, `boolean`, `date-range`, `aoi`) driving derived layers in both authoring and `layout=viewer` modes; omitted when empty |
 | `dashboardColumns`| number  | Optional Dashboard widget-grid column count (1-6, default 2); omitted when default                          |
-| `mapLayout`       | object  | Optional multi-map grid (`rows`, `cols`, `syncView`); omitted for a single map                               |
-| `secondaryMapViews` | array | Optional panes past the primary one, each with its own camera and layer visibility; omitted for a single map |
+| `mapLayout`       | object  | Optional multi-map grid (`rows`, `cols`, `syncView`, optional `syncLayers`); omitted for a single map        |
+| `secondaryMapViews` | array | Optional panes past the primary one, each with its own camera, `layerVisibility`, and optional `layerStyles` (`opacity`, `fillColor`, `strokeColor`); omitted for a single map |
 | `primaryMapLabel` | string  | Optional label for the primary pane of a multi-map grid                                                      |
+| `overviewMap`     | object  | Optional on-map overview / minimap config (`visible`, `collapsed`, `position`, `width`, `height`, `zoomOffset`, `datasetMode`, `layerIds`, optional `basemapStyleUrl`); omitted when default |
 | `bookmarks`       | array   | Optional saved map views from the Bookmarks panel (see below); omitted when there are none                   |
 | `bookmarkGroups`  | array   | Optional folders the bookmarks are organized into; omitted when there are none                               |
 | `styleLibrary`    | array   | Optional project-scoped Style Manager entries (name, tags, kind, `LayerStyle` subset); omitted when empty    |
@@ -57,6 +60,11 @@ file contents do not change.
 | `comments`        | array   | Optional review comments anchored to map points or features, with replies                                    |
 | `interaction`     | object  | Optional startup Identify target and control visibility (see below); omitted by default                      |
 | `metadata`        | object  | Free-form project metadata                                                                                   |
+
+`basemapLabelLanguage` applies to vector basemaps drawn by MapLibre. Symbol
+layers whose label reads an OpenStreetMap name field (`name`, `name_en`,
+`name:latin`…) show the name in the chosen language (`name:<lang>` or
+`name_<lang>`) where the feature has one, and keep the style's label otherwise.
 
 Native offline basemaps can use `geolibre://offline-basemap/pkg-<id>/<flavor>`
 instead of a remote style URL. The native package catalog restores these
@@ -436,6 +444,25 @@ again when they are restored. Share and the standalone HTML export, which must w
 their own, embed the downloaded features. When a layer has both an inline
 `geojson` and a URL, the inline copy is drawn and the URL is not fetched.
 
+A layer can carry an optional `beforeId`: the id of a style layer to draw it
+below, intended for basemap style layers such as `"highway_minor"` to keep
+roads and labels above your data. When placing a GeoLibre layer, GeoLibre first
+looks for the lowest style layer in the map belonging to any GeoLibre layer
+above it in project order; if one exists, the layer is anchored directly
+beneath it and its own `beforeId` is ignored. Only when no layer above it has a
+style layer in the map (for example, the topmost layer, or a lower layer when
+every layer above it is an empty GeoJSON layer or deck.gl-only layer) does
+GeoLibre consult that layer's `beforeId`. In that case, if `beforeId` names an
+existing style layer in the current map style (other than the layer's own style
+layers), the layer is inserted beneath it; otherwise it is placed without an
+anchor at the top of the style (above the basemap). To slide the whole GeoLibre
+stack under a basemap layer reliably, set `beforeId` to a basemap layer id on
+the topmost layer that creates a style layer (or set the same basemap id on
+every layer; pointing `beforeId` at another GeoLibre layer's style layer is
+accepted by the low-level lookup in hand-authored projects, though the UI uses
+layer reordering for that and referencing a lower GeoLibre layer breaks project
+order).
+
 A layer can define an optional `capabilities` set (`query`, `create`, `update`,
 `delete`, `export`) to explicitly declare allowed user and session actions. Each
 flag gates only the actions it names: `query` the identify/attribute-table and
@@ -455,11 +482,27 @@ opened. For that class of layer the flag hides the copy in the file, not the
 data itself.
 
 `capabilities` describes the layer, and the app enforces it in the UI; it is not
-an access-control mechanism. The PostGIS sidecar refuses writes that contradict
-the capabilities the client sends with a save, which keeps an in-app edit from
-contradicting the layer's own configuration, but the sidecar has no independent
-record of a table's capabilities and cannot tell one caller from another. Use
-database grants for restrictions that must hold against an untrusted client.
+an access-control mechanism on its own. For PostGIS tables served through the
+sidecar, `capabilities.view` can reference a server-stored **saved view
+definition** (see [Server API: Saved view definitions](server-api.md#saved-view-definitions-sidecar-postgis)).
+When loaded through a saved view, the sidecar enforces the view's attribute
+predicate, spatial filter, field allowlist, own-features-only rule, caller
+authorization (`allowed_roles` / `allowed_users`), and capability limits on both
+reads and writes, and returns non-authoritative display metadata in
+`layer.savedView` (`name`, `label`, `filterSummary`, `ownFeaturesOnly`,
+`fields`, `capabilities`, `enforcedServerSide: true`) so the UI can describe the
+active restriction honestly. Editing `layer.savedView` or widening
+`layer.capabilities` in the project file never widens enforcement for that saved
+view, and `savedView` is stripped from client-resident layers (local files,
+embedded GeoJSON, COG, PMTiles, Martin vector tiles) where a runtime view
+predicate cannot be enforced. Because `capabilities.view` is supplied in the
+request, preventing a recipient from removing the view or switching to a broader
+view on the same table requires server-side enforcement: enable
+`require_view` / `require_view_for_tables` (or `GEOLIBRE_POSTGIS_REQUIRE_VIEW=1`),
+restrict broader views with `allowed_roles` / `allowed_users` alongside caller
+authentication, and use database roles/grants whenever a user holds a direct
+libpq DSN (the sidecar accepts the connection string from the client and holds
+no database credentials of its own).
 
 For WFS GetFeature and GeoJSON URL layers, `metadata.refresh` can persist an
 optional auto-refresh interval. `intervalMs` can be any positive interval in
@@ -478,7 +521,14 @@ Manual refresh uses the same saved source URL without requiring this metadata.
 Reloadable layers also persist a top-level `connection` record, which is the
 primary source of truth for the refresh cadence and carries the durable
 synchronization status shown in the Layers panel. `metadata.refresh` is kept as
-a legacy fallback for projects saved before `connection` existed:
+a legacy fallback for projects saved before `connection` existed.
+
+Reactive derived layers may also persist a `derivation` record (`vector-tool`,
+`sql-query`, or `model-graph`, with optional `autoUpdate`). `vector-tool` and
+`model-graph` derivations use `parameterBindings` to bind tool inputs to
+`appParameters` controls, while `sql-query` derivations interpolate `{{id}}`
+placeholders directly in `sql` (with optional `parameterIds` for dependency
+tracking):
 
 ```json
 {
@@ -825,6 +875,7 @@ service.
 | `video`          | Supported for georeferenced video overlays                                                         |
 | `image`          | Supported for georeferenced image overlays (KML ground overlays, the Georeferencer, NetCDF grids)  |
 | `3d-tiles`       | Supported through the `maplibre-gl-3d-tiles` package; with `source.ionAssetId` and `metadata.sourceKind: "cesium-ion"`, a Cesium Ion tileset the 3D globe loads with the app's Ion token (3D only) |
+| `streaming`      | Live WebSocket, Server-Sent Events (SSE), MQTT, or OGC SensorThings API point and trail layers (`streaming` config block) |
 
 ## API
 

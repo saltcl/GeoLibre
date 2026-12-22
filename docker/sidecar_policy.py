@@ -30,9 +30,6 @@ UNGUARDED_PREFIXES = frozenset(
         "docs",
         "redoc",
         "openapi.json",
-        # The Live MCP relay answers 404 unless the desktop shell enables it
-        # with GEOLIBRE_LIVE_RELAY_PORT, which no container sets.
-        "relay",
     }
 )
 
@@ -41,6 +38,11 @@ _DENY = (
     '    return 403 \'{"detail":"Sidecar disabled by deployment policy"}\';\n'
     "    types {}\n"
 )
+
+# Included inside `location ^~ /sidecar/` in docker/nginx.conf, which already
+# declares `default_type application/json;` at location scope; repeating it here
+# causes nginx to fail config validation with a duplicate directive error.
+_DENY_OFF = '    return 403 \'{"detail":"Sidecar disabled by deployment policy"}\';\n    types {}\n'
 
 
 def generate_snippets(policy, disabled=False):
@@ -59,7 +61,7 @@ def generate_snippets(policy, disabled=False):
             # nginx matches its normalized URI (percent decoding and slash
             # merging), not $request_uri. ^~ also defeats static-asset regexes.
             guards += f"location ^~ /sidecar/{prefix} {{\n{_DENY}}}\n"
-    off = "# Generated whole-sidecar switch.\n" + ("" if start else _DENY)
+    off = "# Generated whole-sidecar switch.\n" + ("" if start else _DENY_OFF)
     return guards, off, start
 
 

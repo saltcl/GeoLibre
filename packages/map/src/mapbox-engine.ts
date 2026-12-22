@@ -1,4 +1,5 @@
 import { showGlSearchResult } from "./gl-search-result";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import type * as mapboxgl from "mapbox-gl";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import type * as maplibregl from "maplibre-gl";
@@ -15,6 +16,7 @@ import {
   DEFAULT_LAYER_STYLE,
   controlRendersLayer,
   geojsonHasZCoordinates,
+  normalizeSourceReloadRevision,
   redactUrlCredentials,
   styleValue,
 } from "@geolibre/core";
@@ -27,6 +29,7 @@ import {
   type MapEngine,
   type MapEngineCapabilities,
   type MapRenderSurface,
+  type FitBoundsOptions,
   type FlyToCamera,
   type BuiltInMapControl,
   type CameraIdleEvent,
@@ -57,10 +60,16 @@ import { ensureGeneratedImageHandler } from "./generated-images";
 import { installSelectionDragGuard } from "./selection-drag-guard";
 import { hasZoomDependentClusterFilter } from "./cluster-input";
 import { resolveTextFontFromStyleLayers } from "./text-font";
+import {
+  EDGE_LENGTH_LAYER_ID,
+  EDGE_LENGTH_SOURCE_ID,
+  edgeLengthLayer,
+  edgeLengthLines,
+} from "./edge-lengths";
 import { getLayerBounds } from "./geojson-loader";
 import { loadedVectorTileFeatureBounds } from "./loaded-feature-bounds";
 import { captureEngineImage } from "./map-capture";
-import { drawExtentOnCanvas } from "./extent-drawing";
+import { createExtentDrawingSlot, drawExtentOnCanvas } from "./extent-drawing";
 import { globeSafeMaxZoom } from "./globe-fit-bounds";
 import {
   prepareMapboxStandard,
@@ -70,9 +79,14 @@ import {
 } from "./mapbox-standard-style";
 import { arcgisOpacity } from "./vector-style";
 import { LayerControlHost, normalizeLayerBounds } from "./layer-control-host";
+import { resetOrientation } from "./orientation-reset";
 import { ResetBearingControl } from "./reset-bearing-control";
 import { MapboxGlobeControl } from "./mapbox-globe-control";
-import { registerCogDemSource, type CogDemSourceRegistration } from "./cog-dem-source";
+import {
+  registerCogDemSource,
+  terrainSourceDisplayName,
+  type CogDemSourceRegistration,
+} from "./cog-dem-source";
 import { registerMapboxCogDem, type RegisteredMapboxCogDem } from "./mapbox-cog-terrain";
 
 export const MAPBOX_CAPABILITIES: MapEngineCapabilities = Object.freeze({
@@ -98,6 +112,8 @@ export const MAPBOX_CAPABILITIES: MapEngineCapabilities = Object.freeze({
   // The engine is published after the initial style loads.
   deferredEngineReady: true,
   measureTool: true,
+  edgeLengthLabels: true,
+  featureCompare: true,
   controlLayerPanels: true,
   supportedLayerKinds: MAPBOX_SUPPORTED_LAYER_KINDS,
 });
@@ -118,6 +134,7 @@ const HIGHLIGHT_LAYER_IDS = [
 function isOverlayLayerId(id: string): boolean {
   return (
     HIGHLIGHT_LAYER_IDS.includes(id) ||
+    id === EDGE_LENGTH_LAYER_ID ||
     id.startsWith("geolibre-mapbox-extent-") ||
     id.startsWith("geolibre-search-")
   );
@@ -213,6 +230,7 @@ export class MapboxEngine implements MapEngine {
   private cogDemRegistration: CogDemSourceRegistration | null = null;
   private cogDemTileBinding: RegisteredMapboxCogDem | null = null;
   private cogDemUrl: string | null = null;
+  private cogDemSourceName: string | null = null;
   private cogDemGeneration = 0;
   private terrainSourcePending = false;
   private terrainRestorePending = false;
@@ -222,6 +240,16 @@ export class MapboxEngine implements MapEngine {
   }> = [];
   private openCogDem: typeof registerCogDemSource = registerCogDemSource;
   private preferences: MapPreferences | null = null;
+  /** Whether the sides of highlighted polygons are labeled with their lengths. */
+  private edgeLengthsEnabled = false;
+  /** The features the highlight shows now, so the side labels can be redrawn. */
+  private highlightedFeatures: Feature[] = [];
+  /**
+   * A label update arrived while the map was loading (as it is right after
+   * the highlight adds its source), so it is retried when the map is idle.
+   */
+  private edgeLengthsPending = false;
+  private featureHighlightPending = false;
   private pluginControls = new Map<maplibregl.IControl, mapboxgl.IControl>();
   private controlVisibility: Record<BuiltInMapControl, boolean>;
   /** See the constructor option of the same name. */
@@ -251,7 +279,7 @@ export class MapboxEngine implements MapEngine {
     getLayers: () => this.layers,
     getNativeLayerIds: (layer) => this.nativeLayerIds(layer),
     getSourceIds: (layer) => this.getLayerSourceIds(layer),
-    excludedLayerIds: [BLANK_BACKGROUND_LAYER_ID, ...HIGHLIGHT_LAYER_IDS],
+    excludedLayerIds: [BLANK_BACKGROUND_LAYER_ID, ...HIGHLIGHT_LAYER_IDS, EDGE_LENGTH_LAYER_ID],
     // Never hand the control a URL: `mapbox://` styles are not fetchable, and
     // the engine already holds the loaded style's own layers (see styleLoaded),
     // which is a better basemap answer than a second fetch would give.
@@ -284,6 +312,8 @@ export class MapboxEngine implements MapEngine {
     if (this.terrainSourcePending || this.terrainRestorePending) this.reconcileTerrainSource();
     if (this.syncPending) this.syncLayers(this.layers);
     if (this.basemapPending) this.applyBasemap();
+    if (this.featureHighlightPending) this.syncFeatureHighlight();
+    if (this.edgeLengthsPending) this.syncEdgeLengths();
   };
   /**
    * A clustered layer's authored filters are applied to its data before
@@ -480,6 +510,7 @@ export class MapboxEngine implements MapEngine {
     this.releaseRetiredCogDems();
     this.setTerrainEnabled(this.terrain);
     this.syncLayers(this.layers);
+    this.syncFeatureHighlight();
     if (this.layerControlVisible) this.layerControlHost.add();
   };
   // Plugins can add native style layers directly (outside the layer store);
@@ -582,6 +613,28 @@ export class MapboxEngine implements MapEngine {
     const p = this.map?.getFreeCameraOptions().position;
     return p ? p.toAltitude() : null;
   }
+  readTerrainElevation(lngLat?: [number, number]): number | null {
+    if (!this.map) return null;
+    if (this.readProjection() === "globe") return 0;
+    if (!this.isTerrainEnabled() && !this.map.getTerrain?.()) return 0;
+    try {
+      // Matches readCameraAltitude(), which reports Mapbox Earth-datum metres
+      // without planetary body radius scaling.
+      const target = lngLat ?? this.map.getCenter();
+      const raw = this.map.queryTerrainElevation(target);
+      if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+      // When no DEM tile is loaded at the center, Mapbox may still retain the
+      // camera's last center elevation offset on transform._centerAltitude.
+      if (!lngLat) {
+        const host = this.map as { transform?: { _centerAltitude?: number } };
+        const retained = host.transform?._centerAltitude;
+        if (typeof retained === "number" && Number.isFinite(retained)) return retained;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
   flyTo(camera: FlyToCamera): void {
     this.map?.flyTo({ duration: 800, ...camera });
   }
@@ -645,24 +698,28 @@ export class MapboxEngine implements MapEngine {
     this.map?.zoomOut();
   }
   resetNorth(): void {
-    this.map?.resetNorth();
+    if (this.map) resetOrientation(this.map, { bearing: 0 });
   }
   resetNorthPitch(): void {
-    this.map?.resetNorthPitch();
+    if (this.map) resetOrientation(this.map, { bearing: 0, pitch: 0 });
   }
   resetPitch(): void {
-    this.map?.easeTo({ pitch: 0, duration: 1000 });
+    if (this.map) resetOrientation(this.map, { pitch: 0 });
   }
-  fitBounds(bounds: MapExtent): void {
+  fitBounds(bounds: MapExtent, options?: FitBoundsOptions): void {
     const map = this.map;
     if (!map) return;
     if (bounds.some((value) => !Number.isFinite(value))) return;
     // A degenerate point-sized box cannot be fit; fly to the point instead.
     if (bounds[0] === bounds[2] && bounds[1] === bounds[3]) {
+      const pointZoom = Math.max(map.getZoom(), 14);
+      const zoom =
+        options?.maxZoom !== undefined ? Math.min(pointZoom, options.maxZoom) : pointZoom;
       map.flyTo({
         center: [bounds[0], bounds[1]],
-        zoom: Math.max(map.getZoom(), 14),
+        zoom,
         duration: 800,
+        ...(options?.pitch === undefined ? {} : { pitch: options.pitch }),
       });
       return;
     }
@@ -671,13 +728,19 @@ export class MapboxEngine implements MapEngine {
     // *in*, leaving the data behind the horizon. Cap those at the flat-map
     // zoom so they settle on a whole-globe view instead; narrower fits are
     // untouched. (Same rule the MapLibre engine applies.)
-    const maxZoom = globeSafeMaxZoom(bounds, this.getViewportSize(), FIT_BOUNDS_PADDING);
+    const padding = options?.padding ?? FIT_BOUNDS_PADDING;
+    const maxZoom = globeSafeMaxZoom(bounds, this.getViewportSize(), padding, options?.maxZoom);
     map.fitBounds(
       [
         [bounds[0], bounds[1]],
         [bounds[2], bounds[3]],
       ],
-      { padding: FIT_BOUNDS_PADDING, duration: 800, ...(maxZoom === null ? {} : { maxZoom }) },
+      {
+        padding,
+        duration: 800,
+        ...(maxZoom === null ? {} : { maxZoom }),
+        ...(options?.pitch === undefined ? {} : { pitch: options.pitch }),
+      },
     );
   }
   fitLayer(layer: GeoLibreLayer): boolean {
@@ -759,12 +822,16 @@ export class MapboxEngine implements MapEngine {
         : null!,
     );
     map.setRenderWorldCopies(p.renderWorldCopies);
+    const prevProjection = this.readProjection();
     map.setProjection(p.projection);
+    if (this.readProjection() !== prevProjection) notifyMapDisplayCrsChange();
     // mapbox-gl announces neither change through an event the controls could
     // watch, so tell them directly.
     this.globeControl?.update();
     this.scaleControl?.setUnit(p.scaleUnit);
     this.setTerrainEnabled(p.terrainEnabled);
+    // The side labels are in the scale bar's unit system.
+    if (this.edgeLengthsEnabled && this.highlightedFeatures.length > 0) this.syncEdgeLengths();
   }
   syncLayers(layers: GeoLibreLayer[]): void {
     this.layers = layers;
@@ -820,15 +887,7 @@ export class MapboxEngine implements MapEngine {
         const plan = compileMapboxLayer(layer, { textFont: this.textFont, zoom: map.getZoom() });
         const previous = this.previous.get(layer.id);
         const oldPlan = this.plans.get(layer.id);
-        const sourceChanged =
-          oldPlan &&
-          (oldPlan.source.type !== plan.source.type ||
-            (plan.source.type === "geojson" && oldPlan.source.type === "geojson"
-              ? // Clustering is a source option mapbox-gl cannot change in
-                // place, so a renderer switch or new cluster radius/max zoom
-                // rebuilds the source; new data alone goes through setData.
-                clusterOptionsKey(oldPlan.source) !== clusterOptionsKey(plan.source)
-              : JSON.stringify(oldPlan.source) !== JSON.stringify(plan.source)));
+        const sourceChanged = mapboxSourceNeedsRebuild(previous, layer, oldPlan, plan);
         if (sourceChanged) this.removeLayer(layer.id);
         else if (oldPlan) {
           // A companion source that went away or changed shape (the dedup
@@ -1603,28 +1662,56 @@ export class MapboxEngine implements MapEngine {
     featureId: string | string[] | null,
     options?: { fit?: boolean },
   ): void {
-    this.clearFeatureHighlight();
-    if (!layer?.geojson || featureId === null || !this.map?.isStyleLoaded()) return;
+    // Adding the highlight source starts asynchronous loading. Preserve the
+    // readiness of this request rather than testing again after the write.
+    const fit = options?.fit && this.map?.isStyleLoaded();
     const ids = new Set(Array.isArray(featureId) ? featureId : [featureId]);
+    this.highlightedFeatures =
+      layer?.geojson && featureId !== null
+        ? layer.geojson.features.filter((f, i) => ids.has(String(f.id ?? i)))
+        : [];
+    this.syncFeatureHighlight();
+    if (fit && layer && this.highlightedFeatures.length > 0) {
+      this.fitLayer({
+        ...layer,
+        geojson: { type: "FeatureCollection", features: this.highlightedFeatures },
+      });
+    }
+  }
+  /** Rebuild the latest selection once source/style loading permits writes. */
+  private syncFeatureHighlight(): void {
+    const map = this.map;
+    if (!map) return;
+    if (!map.isStyleLoaded()) {
+      this.featureHighlightPending = true;
+      return;
+    }
+    this.featureHighlightPending = false;
+    for (const id of HIGHLIGHT_LAYER_IDS) if (map.getLayer(id)) map.removeLayer(id);
+    if (map.getSource(HIGHLIGHT_SOURCE_ID)) map.removeSource(HIGHLIGHT_SOURCE_ID);
+    if (this.highlightedFeatures.length === 0) {
+      this.syncEdgeLengths();
+      return;
+    }
     const data: FeatureCollection = {
       type: "FeatureCollection",
-      features: layer.geojson.features.filter((f, i) => ids.has(String(f.id ?? i))),
+      features: this.highlightedFeatures,
     };
-    this.map.addSource(HIGHLIGHT_SOURCE_ID, { type: "geojson", data });
-    this.map.addLayer({
+    map.addSource(HIGHLIGHT_SOURCE_ID, { type: "geojson", data });
+    map.addLayer({
       id: HIGHLIGHT_LAYER_IDS[0],
       type: "fill",
       source: HIGHLIGHT_SOURCE_ID,
       filter: ["==", ["geometry-type"], "Polygon"],
       paint: { "fill-color": "#facc15", "fill-opacity": 0.25 },
     });
-    this.map.addLayer({
+    map.addLayer({
       id: HIGHLIGHT_LAYER_IDS[1],
       type: "line",
       source: HIGHLIGHT_SOURCE_ID,
       paint: { "line-color": "#facc15", "line-width": 4 },
     });
-    this.map.addLayer({
+    map.addLayer({
       id: HIGHLIGHT_LAYER_IDS[2],
       type: "circle",
       source: HIGHLIGHT_SOURCE_ID,
@@ -1635,11 +1722,38 @@ export class MapboxEngine implements MapEngine {
         "circle-opacity": 0.6,
       },
     });
-    if (options?.fit) this.fitLayer({ ...layer, geojson: data });
+    this.syncEdgeLengths();
   }
   clearFeatureHighlight(): void {
-    for (const id of HIGHLIGHT_LAYER_IDS) if (this.map?.getLayer(id)) this.map.removeLayer(id);
-    if (this.map?.getSource(HIGHLIGHT_SOURCE_ID)) this.map.removeSource(HIGHLIGHT_SOURCE_ID);
+    this.highlightedFeatures = [];
+    this.syncFeatureHighlight();
+  }
+  setEdgeLengthLabels(enabled: boolean): void {
+    if (enabled === this.edgeLengthsEnabled) return;
+    this.edgeLengthsEnabled = enabled;
+    this.syncEdgeLengths();
+  }
+  /** Redraw the side labels of the highlighted polygons; see `edge-lengths.ts`. */
+  private syncEdgeLengths(): void {
+    const map = this.map;
+    if (!map) return;
+    // `isStyleLoaded()` is false while any source is loading, including the
+    // highlight source added just before this call: retry on idle with the
+    // latest selection and setting rather than dropping the update.
+    if (!map.isStyleLoaded()) {
+      this.edgeLengthsPending = true;
+      return;
+    }
+    this.edgeLengthsPending = false;
+    if (map.getLayer(EDGE_LENGTH_LAYER_ID)) map.removeLayer(EDGE_LENGTH_LAYER_ID);
+    if (map.getSource(EDGE_LENGTH_SOURCE_ID)) map.removeSource(EDGE_LENGTH_SOURCE_ID);
+    if (!this.edgeLengthsEnabled || this.highlightedFeatures.length === 0) return;
+    const data = edgeLengthLines(this.highlightedFeatures, {
+      unit: this.preferences?.scaleUnit ?? "metric",
+    });
+    if (data.features.length === 0) return;
+    map.addSource(EDGE_LENGTH_SOURCE_ID, { type: "geojson", data });
+    map.addLayer(edgeLengthLayer(this.textFont) as Parameters<typeof map.addLayer>[0]);
   }
   startManualPlacement(lngLat: [number, number], options: ManualPlacementOptions): () => void {
     if (!this.map) return () => {};
@@ -1664,14 +1778,20 @@ export class MapboxEngine implements MapEngine {
     this.disposers.add(dispose);
     return dispose;
   }
+  private readonly extentDrawingSlot = createExtentDrawingSlot();
   drawExtent(options: ExtentDrawingOptions): () => void {
     const map = this.map;
-    if (!map) return () => {};
-    const stop = drawExtentOnCanvas(
-      map.getCanvas(),
-      (p) => map.unproject([p.x, p.y]).toArray(),
-      () => this.suspendNavigation(),
-      options,
+    if (!map) {
+      this.extentDrawingSlot.dispose();
+      return () => {};
+    }
+    const stop = this.extentDrawingSlot.start(options, (wrappedOptions) =>
+      drawExtentOnCanvas(
+        map.getCanvas(),
+        (p) => map.unproject([p.x, p.y]).toArray(),
+        () => this.suspendNavigation(),
+        wrappedOptions,
+      ),
     );
     const dispose = () => {
       stop();
@@ -1997,8 +2117,15 @@ export class MapboxEngine implements MapEngine {
   getTerrainCogSource(): string | null {
     return this.cogDemUrl;
   }
+  getTerrainCogSourceName(): string | null {
+    return this.cogDemSourceName;
+  }
   hasCustomTerrainSource(): boolean {
     return this.cogDemRegistration !== null;
+  }
+  async readTerrainDemTile(z: number, x: number, y: number): Promise<Float32Array | null> {
+    if (!this.cogDemRegistration?.readElevationTile) return null;
+    return this.cogDemRegistration.readElevationTile(z, x, y);
   }
   async setTerrainCogSource(source: string | Blob | null, band = 1): Promise<boolean> {
     const normalized = typeof source === "string" ? source.trim() || null : source;
@@ -2022,6 +2149,7 @@ export class MapboxEngine implements MapEngine {
     this.cogDemRegistration = registration;
     this.cogDemTileBinding = nextBinding;
     this.cogDemUrl = typeof normalized === "string" ? normalized : null;
+    this.cogDemSourceName = terrainSourceDisplayName(normalized);
     if (previousReg || previousBinding) {
       this.retiredCogDems.push({ registration: previousReg, binding: previousBinding });
     }
@@ -2060,6 +2188,35 @@ export class MapboxEngine implements MapEngine {
       item.registration?.dispose();
     }
   }
+}
+
+/**
+ * True when a Mapbox layer's primary source must be torn down and re-added
+ * (source type/config changed, clustering options changed, or a non-GeoJSON
+ * tile source bumped `metadata.sourceReloadRevision`).
+ */
+export function mapboxSourceNeedsRebuild(
+  previous: GeoLibreLayer | undefined,
+  layer: GeoLibreLayer,
+  oldPlan: MapboxLayerPlan | undefined,
+  plan: MapboxLayerPlan,
+): boolean {
+  if (!oldPlan) return false;
+  if (oldPlan.source.type !== plan.source.type) return true;
+  if (plan.source.type === "geojson" && oldPlan.source.type === "geojson") {
+    // Clustering is a source option mapbox-gl cannot change in place, so a
+    // renderer switch or new cluster radius/max zoom rebuilds the source; new
+    // data alone goes through setData.
+    return clusterOptionsKey(oldPlan.source) !== clusterOptionsKey(plan.source);
+  }
+  if (
+    previous !== undefined &&
+    normalizeSourceReloadRevision(previous.metadata?.sourceReloadRevision) !==
+      normalizeSourceReloadRevision(layer.metadata?.sourceReloadRevision)
+  ) {
+    return true;
+  }
+  return JSON.stringify(oldPlan.source) !== JSON.stringify(plan.source);
 }
 
 /** The clustering options of a GeoJSON source, which mapbox-gl fixes at creation. */

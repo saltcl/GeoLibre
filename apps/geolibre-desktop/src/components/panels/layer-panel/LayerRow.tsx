@@ -12,7 +12,9 @@ import {
   hasActiveLayerFilter,
   isCesiumOnlyLayer,
   isDuckDBQueryLayer,
+  layerSavedViewRef,
   pluginOwnsPaint,
+  processingOutputStatus,
   rendererAppliesOpacity,
   resolveLayerCapabilities,
   supportsBridgedOpacity,
@@ -43,6 +45,7 @@ import {
   MousePointerClick,
   Palette,
   PencilRuler,
+  ShieldCheck,
   Trash2,
   ZoomIn,
 } from "lucide-react";
@@ -50,6 +53,7 @@ import { layerFilteredHintKey } from "../../../lib/layer-filter-hint";
 import { activateLayerPreservingSelection } from "../../../lib/selection-actions";
 import { getLayerRefreshConfig } from "../../../lib/layer-refresh";
 import { notify } from "../../../lib/notify";
+import { getWarehouseLayerLifecycleState } from "../../../lib/warehouse-client";
 import { LayerSwatchIcon } from "../LayerSwatchIcon";
 import {
   hasNativeIdentifyLayers,
@@ -58,10 +62,56 @@ import {
   type LayerRefreshStatus,
 } from "./layer-panel-utils";
 import { useTouchUi } from "../../../hooks/useTouchUi";
+import { shouldSuppressNativeContextMenu } from "../../../lib/webview-context-guard";
 import { LayerActionsMenuItems, type LayerActionsMenuShared } from "./LayerActionsMenu";
 import { LayerActionsTouchSheet } from "./LayerActionsTouchSheet";
 import { LayerOpacitySlider } from "./LayerOpacitySlider";
 import { useCompactLayerList } from "./useCompactLayerList";
+
+function WarehouseStatusBadge({
+  layer,
+  onOpenDialog,
+}: {
+  layer: GeoLibreLayer;
+  onOpenDialog?: (layerId: string, section?: "inspect" | "token") => void;
+}) {
+  const { t } = useTranslation();
+  const warehouseLifecycle = getWarehouseLayerLifecycleState(layer);
+  if (!warehouseLifecycle) return null;
+  if (warehouseLifecycle.autoRefreshPendingApproval) {
+    return (
+      <button
+        type="button"
+        data-testid="warehouse-reapproval-badge"
+        title={t("layers.warehouse.approvalRequiredDescription")}
+        className="shrink-0 rounded-sm border border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenDialog?.(layer.id, "inspect");
+        }}
+      >
+        {t("layers.warehouse.approvalBadge")}
+      </button>
+    );
+  }
+  if (warehouseLifecycle.metadata.lastError) {
+    return (
+      <button
+        type="button"
+        data-testid="warehouse-error-badge"
+        title={warehouseLifecycle.metadata.lastError}
+        className="shrink-0 rounded-sm border border-destructive/40 bg-destructive/15 px-1 text-[10px] font-medium text-destructive hover:bg-destructive/25"
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpenDialog?.(layer.id, "inspect");
+        }}
+      >
+        {t("layers.warehouse.errorBadge")}
+      </button>
+    );
+  }
+  return null;
+}
 
 interface LayerRowProps {
   layer: GeoLibreLayer;
@@ -85,6 +135,8 @@ interface LayerRowProps {
   onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
   onPointerCancel: () => void;
   onSelect: (event: ReactMouseEvent<HTMLDivElement>, layerId: string) => void;
+  /** Select only this layer (used by right-click so macOS Ctrl+click does not toggle multi-selection). */
+  onSelectOnly: (layerId: string) => void;
   /** Whether this row's name is open for inline rename. */
   editing: boolean;
   editingName: string;
@@ -93,6 +145,8 @@ interface LayerRowProps {
   cancelRename: () => void;
   /** A transient status note (refresh, export, …) for this layer, if any. */
   transientRefreshStatus: LayerRefreshStatus | undefined;
+  /** Session-local ISO timestamp of the latest tile reload request, if any. */
+  lastReloadRequestedAt?: string;
   identifyLayerId: string | null;
   geometryEditLayerId: string | null;
   onToggleGeometryEdit: (layerId: string) => void;
@@ -127,12 +181,14 @@ export function LayerRow({
   onPointerUp,
   onPointerCancel,
   onSelect,
+  onSelectOnly,
   editing,
   editingName,
   setEditingName,
   commitRename,
   cancelRename,
   transientRefreshStatus,
+  lastReloadRequestedAt,
   identifyLayerId,
   geometryEditLayerId,
   onToggleGeometryEdit,
@@ -178,9 +234,12 @@ export function LayerRow({
   // `create`/`update`/`delete` the feature writes, `export` the
   // paths that copy the layer's data out.
   const layerCaps = resolveLayerCapabilities(layer);
+  const savedViewRef = layerSavedViewRef(layer);
+  const unsavedOutputStatus = processingOutputStatus(layer);
   const canIdentify =
     layerCaps.query &&
     (layer.type === "geojson" ||
+      layer.type === "streaming" ||
       isDuckDBQueryLayer(layer) ||
       (layer.type === "wms" &&
         typeof layer.source.layers === "string" &&
@@ -285,11 +344,19 @@ export function LayerRow({
               time: relativeSyncTime(layer.connection.lastSyncedAt, i18n.language),
             }),
           }
-        : undefined);
+        : lastReloadRequestedAt
+          ? {
+              type: "info",
+              message: t("layers.reloadRequestedAt", {
+                time: relativeSyncTime(lastReloadRequestedAt, i18n.language),
+              }),
+            }
+          : undefined);
   const isRefreshing = refreshStatus?.type === "refreshing";
   // Compact rows keep only the header line; the selected row (and any row
   // mid-rename or mid-edit) still shows its slider and actions.
   const [compactLayerList] = useCompactLayerList();
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const showDetails = !compactLayerList || selected || editing || geometryEditActive;
   return (
     <div
@@ -323,6 +390,15 @@ export function LayerRow({
       role="listitem"
       aria-level={group ? groupDepth(group) + 2 : 1}
       onClick={(e) => onSelect(e, layer.id)}
+      onContextMenu={(e) => {
+        if (e.defaultPrevented) return;
+        if (!shouldSuppressNativeContextMenu(e.target, window.getSelection())) return;
+        e.preventDefault();
+        if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target)) return;
+        if (!selected) onSelectOnly(layer.id);
+        if (touchUi) setTouchActionsOpen(true);
+        else setActionsMenuOpen(true);
+      }}
     >
       {dropTarget && draggedDisplayIndex > displayIndex && (
         <div className="pointer-events-none absolute -top-1 left-2 right-2 h-1 rounded-full bg-primary shadow-[0_0_0_2px_hsl(var(--background))]" />
@@ -457,6 +533,53 @@ export function LayerRow({
             />
           </span>
         )}
+        {/* Server-enforced saved view indicator (issue #1675). Only shown on
+            server-backed per-request layers with an active view reference. */}
+        {savedViewRef &&
+          (() => {
+            const matchingSavedView =
+              layer.savedView?.name === savedViewRef ? layer.savedView : undefined;
+            const displayName = matchingSavedView?.label ?? savedViewRef;
+            return (
+              <span
+                title={
+                  matchingSavedView?.filterSummary
+                    ? t("layers.savedViewBadgeWithSummary", {
+                        name: displayName,
+                        summary: matchingSavedView.filterSummary,
+                      })
+                    : t("layers.savedViewBadge", { name: displayName })
+                }
+              >
+                <ShieldCheck
+                  className="h-3 w-3 shrink-0 text-primary"
+                  role="img"
+                  aria-label={t("layers.savedViewBadge", { name: displayName })}
+                />
+              </span>
+            );
+          })()}
+        {unsavedOutputStatus && (
+          <span
+            role="note"
+            data-testid="unsaved-processing-output-badge"
+            data-output-status={unsavedOutputStatus}
+            title={
+              unsavedOutputStatus === "unsaved-not-in-project"
+                ? t("layers.unsavedProcessingOutputNotInProjectHint")
+                : t("layers.unsavedProcessingOutputInMemoryHint")
+            }
+            aria-label={
+              unsavedOutputStatus === "unsaved-not-in-project"
+                ? t("layers.unsavedProcessingOutputNotInProjectHint")
+                : t("layers.unsavedProcessingOutputInMemoryHint")
+            }
+            className="shrink-0 rounded-sm border border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+          >
+            {t("layers.unsavedProcessingOutputBadge")}
+          </span>
+        )}
+        <WarehouseStatusBadge layer={layer} onOpenDialog={menu.onOpenWarehouseDialog} />
         {/* The 3D globe renders a subset of the layer kinds the
             2D map does (#2217). An unsupported layer stays in the
             project and comes back when MapLibre does, so flag the
@@ -512,7 +635,12 @@ export function LayerRow({
         )}
       {refreshStatus && (
         <p
-          title={layer.connection?.lastError ?? layer.connection?.lastSyncedAt ?? ""}
+          title={
+            layer.connection?.lastError ??
+            layer.connection?.lastSyncedAt ??
+            lastReloadRequestedAt ??
+            ""
+          }
           className={`mt-1 text-[10px] ${
             refreshStatus.type === "error"
               ? "text-destructive"
@@ -526,6 +654,19 @@ export function LayerRow({
           {refreshStatus.message}
         </p>
       )}
+      {!transientRefreshStatus &&
+        lastReloadRequestedAt &&
+        Boolean(layer.connection?.lastError || layer.connection?.lastSyncedAt) && (
+          <p
+            data-testid="layer-row-reload-requested"
+            title={lastReloadRequestedAt}
+            className="mt-0.5 text-[10px] text-muted-foreground"
+          >
+            {t("layers.reloadRequestedAt", {
+              time: relativeSyncTime(lastReloadRequestedAt, i18n.language),
+            })}
+          </p>
+        )}
       {arcgisEditsUnsent && !refreshStatus && (
         <p className="mt-1 text-[10px] text-amber-600">{t("layers.arcgisEditsUnsent")}</p>
       )}
@@ -707,7 +848,7 @@ export function LayerRow({
               />
             </>
           ) : (
-            <DropdownMenu>
+            <DropdownMenu open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"

@@ -1,4 +1,9 @@
-import { normalizeModelGraph, useAppStore } from "@geolibre/core";
+import {
+  contiguousGeometryBounds,
+  materializeLayerGeoJson,
+  normalizeModelGraph,
+  useAppStore,
+} from "@geolibre/core";
 import {
   ALGORITHMS,
   VECTOR_TOOLS,
@@ -20,12 +25,17 @@ import {
 } from "@geolibre/processing";
 import { SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
 import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
-import type { Feature, FeatureCollection } from "geojson";
+import type { Feature, FeatureCollection, Point, Polygon } from "geojson";
 import type { RefObject } from "react";
-import type { MapEngine } from "@geolibre/map";
+import {
+  boundsCenter,
+  focusSearchResult,
+  imageBlobToDataUrl,
+  searchBounds,
+  type MapEngine,
+} from "@geolibre/map";
 import { isTiff } from "./binary-output";
 import { beginProcessingRun } from "../processing-history";
-import { imageBlobToDataUrl } from "@geolibre/map";
 import { styleParamPatch } from "./style-params";
 import {
   base64ToBytes,
@@ -34,9 +44,14 @@ import {
   tileOptionsFromParams,
 } from "./raster-params";
 import { parameterKind } from "../whitebox-param-kind";
+import { wasmByteLimitForKind } from "@geolibre/processing/wasm-input-limits";
 import { canUseLayerForParameter, fetchLayerBytes } from "../whitebox-layer-inputs";
 import { createAppAPI } from "../../hooks/usePlugins";
 import { buildModelToolCatalog } from "../model-tool-catalog";
+import { buildProjectSnapshot } from "../build-project-snapshot";
+import { withIdentifyTarget } from "../lightweight-html-export";
+import { buildProjectLightweightHtml } from "../lightweight-html-project";
+import { buildSelfContainedLayers } from "../self-contained-layers";
 import {
   SCRIPT_MAP_CONTROL_EVENT,
   SCRIPTABLE_MAP_CONTROLS,
@@ -152,6 +167,73 @@ function requireLayerId(params: Record<string, unknown>): string {
   return id;
 }
 
+function extractFocusGeometry(raw: unknown): Point | Polygon | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return obj.features.length > 0 ? extractFocusGeometry(obj.features[0]) : null;
+  }
+  if (obj.type === "Feature") {
+    return extractFocusGeometry(obj.geometry);
+  }
+  if (
+    obj.type === "Point" &&
+    Array.isArray(obj.coordinates) &&
+    obj.coordinates.length >= 2 &&
+    Number.isFinite(obj.coordinates[0]) &&
+    Number.isFinite(obj.coordinates[1])
+  ) {
+    return {
+      type: "Point",
+      coordinates: [Number(obj.coordinates[0]), Number(obj.coordinates[1])],
+    };
+  }
+  if (obj.type === "Polygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    for (const ring of obj.coordinates) {
+      if (
+        !Array.isArray(ring) ||
+        ring.length < 4 ||
+        !ring.every(
+          (pt) =>
+            Array.isArray(pt) &&
+            Number.isFinite(pt[0]) &&
+            Number.isFinite(pt[1]) &&
+            Math.abs(pt[0]) <= 180 &&
+            Math.abs(pt[1]) <= 90,
+        )
+      )
+        return null;
+      const last = ring.at(-1) as unknown[];
+      if (ring[0][0] !== last[0] || ring[0][1] !== last[1]) return null;
+    }
+    return obj as unknown as Polygon;
+  }
+  if (obj.type === "MultiPolygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    const firstPoly = obj.coordinates[0];
+    if (Array.isArray(firstPoly) && firstPoly.length > 0) {
+      return extractFocusGeometry({ type: "Polygon", coordinates: firstPoly });
+    }
+  }
+  return null;
+}
+
+function polygonBbox(polygon: Polygon): [number, number, number, number] | null {
+  const bounds = contiguousGeometryBounds(polygon);
+  if (bounds.invalid || bounds.count === 0) return null;
+  const east =
+    bounds.maxLon > 180 && bounds.maxLon - bounds.minLon < 360
+      ? bounds.maxLon - 360
+      : bounds.maxLon;
+  return searchBounds([bounds.minLon, bounds.minLat, east, bounds.maxLat]);
+}
+
+/**
+ * Shared focus-highlight disposer per live map engine so transports
+ * (command bridge, notebook bridge, Jupyter relay, Python console) replace
+ * and clear each other's highlight consistently without leaking across engines.
+ */
+const activeFocusDisposers = new WeakMap<MapEngine, () => void>();
+
 /**
  * Build the scripting command handlers over the live store + map controller.
  *
@@ -160,6 +242,16 @@ function requireLayerId(params: Record<string, unknown>): string {
  */
 export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers {
   const { getController } = deps;
+  let ownedFocusDispose: (() => void) | null = null;
+  const clearFocusHighlight = (engine: MapEngine | null): void => {
+    const active = engine ? activeFocusDisposers.get(engine) : undefined;
+    if (engine) activeFocusDisposers.delete(engine);
+    active?.();
+    if (ownedFocusDispose && ownedFocusDispose !== active) {
+      ownedFocusDispose();
+    }
+    ownedFocusDispose = null;
+  };
 
   const handlers: ScriptingHandlers = {
     // -- view / camera ------------------------------------------------------
@@ -180,6 +272,62 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         .setMapView(params as Parameters<ReturnType<typeof useAppStore.getState>["setMapView"]>[0]);
       return null;
     },
+    focusLocation: (params) => {
+      if (params.clear === true) {
+        clearFocusHighlight(getController());
+        return { cleared: true };
+      }
+
+      const engine = getController();
+      let lat = typeof params.lat === "number" && Number.isFinite(params.lat) ? params.lat : null;
+      let lon = typeof params.lon === "number" && Number.isFinite(params.lon) ? params.lon : null;
+      let bbox = searchBounds(params.bbox);
+      const geometry = extractFocusGeometry(params.geojson);
+      const label = typeof params.label === "string" ? params.label : undefined;
+
+      if (geometry?.type === "Polygon") {
+        const extent = polygonBbox(geometry);
+        if (!extent) throw new Error("Invalid focusLocation polygon");
+        bbox ??= extent;
+      }
+      if (geometry?.type === "Point") {
+        [lon, lat] = geometry.coordinates;
+      } else if (bbox && (lat === null || lon === null)) {
+        const [cx, cy] = boundsCenter(bbox);
+        lon ??= cx;
+        lat ??= cy;
+      }
+      if (lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        throw new Error("focusLocation requires valid coordinates, bbox, or geojson");
+      }
+      clearFocusHighlight(engine);
+      const rawDispose = focusSearchResult(
+        engine,
+        [lon, lat],
+        bbox,
+        geometry?.type === "Polygon" ? geometry : undefined,
+        typeof params.zoom === "number" ? params.zoom : undefined,
+        13,
+        typeof params.pitch === "number" ? params.pitch : undefined,
+      );
+      let disposed = false;
+      const nextDispose = rawDispose
+        ? () => {
+            if (disposed) return;
+            disposed = true;
+            rawDispose();
+          }
+        : null;
+      ownedFocusDispose = nextDispose;
+      if (engine && nextDispose) activeFocusDisposers.set(engine, nextDispose);
+
+      return {
+        focused: true,
+        ...(label ? { label } : {}),
+        center: [lon, lat] as [number, number],
+        ...(bbox ? { bbox } : {}),
+      };
+    },
 
     // -- queries ------------------------------------------------------------
     identify: (params) => {
@@ -191,7 +339,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const layerId = requireLayerId(params);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
       if (!layer) throw new Error(`No layer with id "${layerId}"`);
-      return layer.geojson?.features ?? [];
+      return materializeLayerGeoJson(layer)?.features ?? [];
     },
     getSelectedFeatures: () => {
       // Selection is a single layer+feature pair in the store; return it as a
@@ -201,7 +349,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const { selectedLayerId, selectedFeatureId } = state;
       if (!selectedLayerId || !selectedFeatureId) return [];
       const layer = state.layers.find((item) => item.id === selectedLayerId);
-      const features = layer?.geojson?.features ?? [];
+      const features = materializeLayerGeoJson(layer)?.features ?? [];
       // Mirror the controller's id convention (String(feature.id ?? index)) so a
       // selectedFeatureId derived from an index still resolves.
       const match = features.find(
@@ -582,12 +730,18 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
             );
           }
           if (kind === "vector_in") {
-            if (!layer.geojson) {
+            const materialized = materializeLayerGeoJson(layer);
+            if (!materialized) {
               throw new Error(`Layer "${layer.name}" has no in-memory GeoJSON for "${param.name}"`);
             }
-            inputs.push({ name: layer.name, kind, geojson: layer.geojson });
+            inputs.push({ name: layer.name, kind, geojson: materialized });
           } else {
-            const bytes = await fetchLayerBytes(layer);
+            const bytes = await fetchLayerBytes(layer, {
+              maxBytes: wasmByteLimitForKind(
+                kind === "raster_in" || kind === "lidar_in" ? kind : "file_in",
+              ),
+              inputName: param.name,
+            });
             if (!bytes) {
               throw new Error(`Layer "${layer.name}" is not fetchable for "${param.name}"`);
             }
@@ -860,6 +1014,29 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const engine = getController();
       if (!engine) throw new Error("The map is not ready yet");
       return imageBlobToDataUrl(await engine.captureImage());
+    },
+    // The lightweight HTML page of the current project (Project > Export >
+    // Export as lightweight HTML), for Python's `to_html(mode="maplibre")`.
+    toLightweightHtml: async (params) => {
+      // The same self-contained layers the menu exports: a plain snapshot
+      // leaves out fetched URL GeoJSON and desktop file references, as a save
+      // does, and the page would then skip layers the map shows.
+      const { layers: liveLayers, projectGeneration } = useAppStore.getState();
+      const layers = await buildSelfContainedLayers(liveLayers);
+      // Reading a layer's data can take a while; a project opened meanwhile
+      // would mix its view and groups with the old project's layers.
+      if (useAppStore.getState().projectGeneration !== projectGeneration) {
+        throw new Error("The project changed while the page was being built; export again.");
+      }
+      // `setIdentify` is session state, which the snapshot does not carry, so
+      // the caller passes its Identify target for the page's click popups.
+      const project = withIdentifyTarget(
+        buildProjectSnapshot(controllerRefFrom(getController), { layers }),
+        params.identify,
+      );
+      const title =
+        typeof params.title === "string" && params.title.trim() ? params.title : project.name;
+      return buildProjectLightweightHtml(project, title, liveLayers);
     },
   };
   return handlers;

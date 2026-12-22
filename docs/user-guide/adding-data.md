@@ -2,6 +2,8 @@
 
 The **Add Data** menu is the main way to bring layers into GeoLibre. It groups sources into Files, Web services, Cloud formats, 3D layers, and Databases. You can also drag files straight onto the map.
 
+**Add Data → Quick add or paste URL…** searches every data source by name, or detects a pasted URL's format and offers the dialog or panel that loads it. A dialog or panel it can't fill in, such as the vector, STAC, LiDAR, Gaussian splatting, 3D Tiles, NetCDF, glTF, OSM PBF, ArcGIS VTPK/TPKX or CityJSON one, opens empty with the URL copied to the clipboard to paste there. The copy is the whole URL, so an API key, token or password in it, such as a Google Maps `key=` or the password in `https://user:password@host/…`, is copied too, and it stays on the clipboard after the dialog closes, and in the clipboard history if your system keeps one. When the URL carries credentials, the notice that confirms the copy says they were copied and shows the URL without them. If the copy fails, the notice shows the whole URL for you to copy, and says when it includes credentials. The clipboard is outside the [credential redaction](../project-format.md#credential-redaction) that keeps such keys out of shared and exported projects.
+
 For a consolidated list of file formats, service protocols, and platform limitations, see [Supported Data Formats](../data-formats.md).
 
 To collect supported dataset links from a catalog or other webpage and open several at once, use the [GeoLibre Chrome extension](chrome-extension.md), available from the [Chrome Web Store](https://chromewebstore.google.com/detail/open-data-in-geolibre/joinecgbfoldanidcoakpjgkbaceaooj).
@@ -20,6 +22,7 @@ To collect supported dataset links from a catalog or other webpage and open seve
 | **Geotagged Photos** | Reads the EXIF GPS tags from a set of photos and places each one on the map as a point with a thumbnail. |
 | **GPX Layer** | Loads a GPX file or URL and splits it into separate waypoint, track, and route layers. |
 | **GeoPDF Layer** | Adds the map frame of a georeferenced PDF (a GeoPDF from Avenza Maps, USGS, QGIS, ArcGIS, or a GeoLibre Print Layout export) as an image layer. See [GeoPDF](#geopdf). |
+| **CityJSON Layer** | Loads a CityJSON 1.1 or 2.0 file or URL, as 3D surfaces or as object footprints with buildings and other volumes extruded to their heights. A CityJSON file can also be dropped on the map, which draws its 3D surfaces. Coordinates are reprojected from the selected or embedded source CRS. |
 | **IndoorGML Layer** | Loads an OGC IndoorGML file or URL: rooms, corridors and doors extruded to their real heights, and the navigation network drawn at its own elevations, all linked to the floor picker. See [IndoorGML buildings](#indoorgml-buildings). |
 | **LandXML Layer** | Loads a LandXML file or URL and imports selected TIN surfaces, horizontal alignments, vertical profile metadata, and survey points. Projected coordinates are reprojected from the selected or embedded source CRS. |
 | **Encoded Polyline** | Loads Google (precision 5) or Valhalla/Mapbox (precision 6) encoded polyline strings from pasted text or uploaded text files. |
@@ -101,7 +104,12 @@ Many IndoorGML files name no coordinate system. When the file has a `srsName` it
 Pick the **Layer type** that matches the service, then give it a service URL or a
 portal item ID. For a secured service, set **Authentication** to **Sign in with
 ArcGIS** or paste an access token; see
-[Signing in with ArcGIS](../arcgis-editing.md#signing-in-with-arcgis).
+[Signing in with ArcGIS](../arcgis-editing.md#signing-in-with-arcgis). When
+**Quick add or paste URL…** detects a URL with a `token` in it as an ArcGIS REST
+service, choosing **Open source** (or pressing Enter) opens this dialog with the
+token already entered under **Authentication**. Add an I3S scene layer with
+**3D Tiles Layer** under [3D layers](#3d-layers) instead, and leave its token in
+the URL.
 
 | Layer type | Service | How it loads |
 | --- | --- | --- |

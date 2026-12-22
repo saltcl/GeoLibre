@@ -1,4 +1,9 @@
-import { shouldZoomToNewLayers, useAppStore } from "@geolibre/core";
+import {
+  PROCESSING_OUTPUT_METADATA_KEY,
+  redactConfigurationCredentials,
+  shouldZoomToNewLayers,
+  useAppStore,
+} from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import {
   assembleTerrainDem,
@@ -6,7 +11,15 @@ import {
   viewshedToRgba,
   MAX_VIEWSHED_RADIUS_METERS,
   MIN_VIEWSHED_RADIUS_METERS,
+  resolveCurvature,
+  type CurvatureOptions,
+  type ResolvedCurvature,
+  type TerrainDem,
+  type TerrainElevationProvider,
 } from "@geolibre/processing";
+import { useDesktopSettingsStore } from "../hooks/useDesktopSettings";
+import { resolveQuickAnalysisDemProvider } from "./quick-analysis-dem";
+import { getTerrainVisibility } from "./terrain-visibility-settings";
 
 /**
  * Run a viewshed from a clicked map point and add the result as a layer
@@ -39,6 +52,16 @@ export interface RunViewshedOptions {
   layerName: string;
   /** Optional abort signal to cancel terrain fetching and viewshed computation. */
   signal?: AbortSignal;
+  /**
+   * The Earth model. Defaults to the shared terrain-visibility settings the
+   * Line of Sight panel edits, so both tools agree.
+   */
+  curvature?: CurvatureOptions;
+  /**
+   * Override the elevation provider (tests or programmatic callers). Defaults
+   * to the DEM source configured under Settings -> Terrain / Analysis.
+   */
+  terrainSource?: TerrainElevationProvider;
 }
 
 export interface ViewshedRunResult {
@@ -46,6 +69,48 @@ export interface ViewshedRunResult {
   /** Share of the analysed area that is visible, 0-1. */
   visibleFraction: number;
   observerGroundMeters: number;
+}
+
+interface ViewshedLayerMetadataOptions {
+  lng: number;
+  lat: number;
+  radiusMeters: number;
+  observerHeightMeters: number;
+  observerGroundMeters: number;
+  curvature: ResolvedCurvature;
+  dem: TerrainDem;
+}
+
+/** Build the persisted provenance for an interactive viewshed result. */
+export function viewshedLayerMetadata(options: ViewshedLayerMetadataOptions) {
+  const { dem, curvature } = options;
+  return {
+    [PROCESSING_OUTPUT_METADATA_KEY]: true,
+    viewshed: {
+      lng: options.lng,
+      lat: options.lat,
+      radiusMeters: options.radiusMeters,
+      observerHeightMeters: options.observerHeightMeters,
+      observerGroundMeters: options.observerGroundMeters,
+      // Recorded so a saved result says which Earth model produced it.
+      curvature: curvature.curvature,
+      refractionCoefficient: curvature.refractionCoefficient,
+      earthRadiusMeters: curvature.earthRadiusMeters,
+      ...(dem.elevationSource
+        ? {
+            elevationSource: {
+              ...dem.elevationSource,
+              urlTemplate: redactConfigurationCredentials(dem.elevationSource.urlTemplate),
+            },
+          }
+        : {}),
+      ...(dem.terrainZoom !== undefined ? { terrainZoom: dem.terrainZoom } : {}),
+      ...(dem.terrainTiles ? { terrainTiles: dem.terrainTiles } : {}),
+      ...(dem.samplingResolutionMeters
+        ? { samplingResolutionMeters: dem.samplingResolutionMeters }
+        : {}),
+    },
+  };
 }
 
 /** Encode an RGBA grid as a PNG data URL. */
@@ -91,12 +156,36 @@ export async function runViewshed(options: RunViewshedOptions): Promise<Viewshed
     MAX_VIEWSHED_RADIUS_METERS,
     Math.max(MIN_VIEWSHED_RADIUS_METERS, options.radiusMeters),
   );
-  const dem = await assembleTerrainDem({
-    lng: options.lng,
-    lat: options.lat,
-    radiusMeters,
-    signal: options.signal,
+  // Captured before the terrain fetch, so toggling the setting while tiles
+  // load affects only later runs, not this one.
+  // Merged per field, so a partial override keeps the rest of the stored model.
+  const stored = getTerrainVisibility();
+  const override = options.curvature ?? {};
+  const curvature = resolveCurvature({
+    curvature: override.curvature ?? stored.curvature,
+    refractionCoefficient: override.refractionCoefficient ?? stored.refractionCoefficient,
+    earthRadiusMeters: override.earthRadiusMeters ?? stored.earthRadiusMeters,
   });
+  const ownsTerrainSource = !options.terrainSource;
+  const terrainSource =
+    options.terrainSource ??
+    (await resolveQuickAnalysisDemProvider({
+      settings: useDesktopSettingsStore.getState().desktopSettings.quickAnalysisDem,
+      mapController: options.mapControllerRef?.current,
+    }));
+  let dem: TerrainDem | null;
+  try {
+    if (options.signal?.aborted) return null;
+    dem = await assembleTerrainDem({
+      lng: options.lng,
+      lat: options.lat,
+      radiusMeters,
+      signal: options.signal,
+      terrainSource,
+    });
+  } finally {
+    if (ownsTerrainSource) terrainSource.dispose?.();
+  }
   if (!dem) return null;
 
   const result = await computeViewshedAsync(
@@ -108,10 +197,12 @@ export async function runViewshed(options: RunViewshedOptions): Promise<Viewshed
     },
     radiusMeters,
     options.signal,
+    curvature,
   );
   if (options.signal?.aborted) return null;
-  // Not checked for zero: computeViewshed always marks the observer's own cell,
-  // so visibleCells is at least 1 by construction.
+  // When the observer falls outside a partial DEM (such as a local COG), ground
+  // elevation is NaN and computeViewshed returns 0 visible cells.
+  if (!Number.isFinite(result.observerGroundMeters) || result.visibleCells === 0) return null;
 
   const url = await rgbaToPngDataUrl(viewshedToRgba(result), result.width, result.height);
   if (!url || options.signal?.aborted) return null;
@@ -139,15 +230,15 @@ export async function runViewshed(options: RunViewshedOptions): Promise<Viewshed
       // so without this the Layers panel's zoom-to button does nothing.
       bounds: result.bbox,
       sourceKind: VIEWSHED_SOURCE_KIND,
-      metadata: {
-        viewshed: {
-          lng: options.lng,
-          lat: options.lat,
-          radiusMeters,
-          observerHeightMeters: options.observerHeightMeters ?? DEFAULT_OBSERVER_HEIGHT_METERS,
-          observerGroundMeters: result.observerGroundMeters,
-        },
-      },
+      metadata: viewshedLayerMetadata({
+        lng: options.lng,
+        lat: options.lat,
+        radiusMeters,
+        observerHeightMeters: options.observerHeightMeters ?? DEFAULT_OBSERVER_HEIGHT_METERS,
+        observerGroundMeters: result.observerGroundMeters,
+        curvature,
+        dem,
+      }),
     },
   );
 

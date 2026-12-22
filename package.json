@@ -1,6 +1,6 @@
 {
   "name": "geolibre",
-  "version": "3.10.0",
+  "version": "3.15.0",
   "private": true,
   "description": "GeoLibre: a free and open-source, lightweight, cloud-native GIS platform for visualizing, exploring, and analyzing geospatial data. It runs in the web browser, on the desktop, on mobile, and inside Jupyter notebooks, all while keeping your data local and private",
   "workspaces": [
@@ -37,7 +37,9 @@
     "test:e2e:features": "playwright test --project=features",
     "test:e2e:sso": "playwright test -c e2e/enterprise-sso/playwright.config.ts",
     "test:e2e:preview": "playwright test -c e2e/preview/playwright.config.ts",
-    "check:rust": "cargo check --manifest-path apps/geolibre-desktop/src-tauri/Cargo.toml",
+    "check:rust": "cargo check --manifest-path apps/geolibre-desktop/src-tauri/Cargo.toml && npm run test:native-document-copy",
+    "test:native-document-copy": "cargo test --locked --manifest-path tests/native-document-copy/Cargo.toml",
+    "test:ios-picker-policy": "bash scripts/test-ios-picker-policy.sh",
     "check:shared-deps": "node scripts/check-shared-deps.mjs",
     "check:untested-modules": "node scripts/check-untested-modules.mjs",
     "check:gis-portals": "node --import tsx scripts/check-gis-portals.mjs",
@@ -62,30 +64,31 @@
     "tauri:build:mas": "node scripts/tauri-build.mjs --mas",
     "msix:build": "pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/msix/build-msix.ps1",
     "portable:build": "pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/portable/build-portable.ps1",
-    "lint:syntax": "eslint apps packages workers tests --max-warnings 79",
-    "lint:typed": "node scripts/lint-typed.mjs --max-warnings 35"
+    "lint:syntax": "eslint apps packages workers tests --max-warnings 0",
+    "lint:typed": "node scripts/lint-typed.mjs --max-warnings 0"
   },
   "dependencies": {
     "patch-package": "^8.0.1"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.14.0",
-    "@playwright/test": "^1.65.1",
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.0",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
     "esbuild": "^0.28.2",
-    "eslint": "^10.15.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-jsx-a11y": "^6.10.2",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "fflate": "^0.8.3",
+    "fflate": "^0.8.4",
     "happy-dom": "^21.0.4",
     "linkedom": "^0.18.15",
-    "oxlint": "1.95.0",
-    "oxlint-tsgolint": "7.0.2008",
-    "tsx": "^4.23.15",
-    "typescript-eslint": "^8.73.0"
+    "oxlint": "1.98.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "terrio-crs": "0.4.0",
+    "tsx": "^4.23.16",
+    "typescript-eslint": "^8.76.0"
   },
   "overrides": {
     "@deck.gl/geo-layers": {
@@ -97,7 +100,7 @@
     "@loaders.gl/compression": {
       "fflate": "^0.8.3"
     },
-    "@maplibre/maplibre-gl-style-spec": "26.7.0",
+    "@maplibre/maplibre-gl-style-spec": "27.2.0",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.5"
     },
@@ -113,9 +116,10 @@
       ".": "^2.0.2",
       "minimatch": "^11.0.5"
     },
-    "maplibre-gl": "6.18.0",
+    "maplibre-gl": "6.22.0",
     "miniflare": {
-      "undici": "^7.29.0"
+      "undici": "^7.29.0",
+      "ws": "^8.23.0"
     },
     "sweepline-intersections": "^1.5.0",
     "texture-compressor": {
@@ -128,10 +132,11 @@
     }
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19"
   },
   "allowScripts": {
     "@google/genai": true,
+    "browser-tabs-lock": false,
     "core-js": true,
     "esbuild": true,
     "protobufjs": true,

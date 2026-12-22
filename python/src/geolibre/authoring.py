@@ -1,6 +1,6 @@
 """Widget-free operations on whole GeoLibre project dicts.
 
-``project.py`` *builds* pieces (a layer, a plugin-state blob). This module
+The ``project`` package *builds* pieces (a layer, a plugin-state blob). This module
 *applies* them to a project: adding and restyling layers, moving the camera,
 composing the map controls, and reading a project back as a summary.
 
@@ -16,9 +16,10 @@ import copy
 import json
 import math
 import os
+import secrets
 import stat
-import tempfile
 import uuid
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -78,6 +79,36 @@ def _finite(value: Any, field: str) -> float:
     return number
 
 
+def parse_project_bytes(raw: bytes, source: str | Path = "<memory>") -> dict[str, Any]:
+    """Parse raw UTF-8 JSON bytes into a normalized GeoLibre project dict.
+
+    Args:
+        raw: Raw UTF-8 project file bytes.
+        source: Display label for error messages.
+
+    Returns:
+        The parsed project dict with ``layers`` guaranteed to be a list.
+
+    Raises:
+        ValueError: If ``raw`` exceeds ``MAX_PROJECT_BYTES``, is not valid UTF-8
+            JSON, or does not decode to a JSON object.
+    """
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError(f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Project file is not valid JSON: {source} ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Project file must contain a JSON object: {source}")
+    # `layers` is the one field every operation here indexes into. Seeding it
+    # keeps a hand-written or truncated project usable instead of raising a
+    # KeyError from deep inside an unrelated call.
+    if not isinstance(data.get("layers"), list):
+        data["layers"] = []
+    return data
+
+
 def load_project(path: str | Path) -> dict[str, Any]:
     """Read a ``.geolibre.json`` file into a project dict.
 
@@ -96,18 +127,7 @@ def load_project(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"Project file not found: {file}")
     if file.stat().st_size > MAX_PROJECT_BYTES:
         raise ValueError(f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit")
-    try:
-        data = json.loads(file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Project file is not valid JSON: {file} ({exc})") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Project file must contain a JSON object: {file}")
-    # `layers` is the one field every operation here indexes into. Seeding it
-    # keeps a hand-written or truncated project usable instead of raising a
-    # KeyError from deep inside an unrelated call.
-    if not isinstance(data.get("layers"), list):
-        data["layers"] = []
-    return data
+    return parse_project_bytes(file.read_bytes(), file)
 
 
 _GEOJSON_TYPES = frozenset(
@@ -162,12 +182,88 @@ def _serialize_project_value(value: Any, depth: int) -> str:
     return json.dumps(value, allow_nan=False)
 
 
-def save_project(path: str | Path, project: dict[str, Any]) -> Path:
-    """Write a project dict to disk as formatted JSON.
+def serialize_project_bytes(project: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+    """Serialize a project dict to formatted UTF-8 bytes with an optional byte cap."""
+    encoded = (_serialize_project_value(project, 0) + "\n").encode("utf-8")
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise ValueError(f"Project file exceeds the {max_bytes // (1024 * 1024)} MB limit")
+    return encoded
 
-    Parent directories are created. The file is written with a trailing newline
-    and two-space indentation so it reads and diffs like the rest of the repo's
-    JSON.
+
+def write_bytes_atomic(
+    path: str | Path,
+    payload: bytes,
+    *,
+    before_replace: Callable[[], None] | None = None,
+    mode: int = 0o666,
+) -> Path:
+    """Atomically write raw bytes to ``path`` via a sibling temp file and ``os.replace``.
+
+    Parent directories are created. Newly created files use ``mode`` masked by
+    the process umask (default ``0o666``, matching ``Path.write_bytes``; pass
+    ``0o600`` for owner-only files such as saved projects), while replacing an
+    existing file preserves its mode. If an error occurs before replacement
+    completes, the temporary file is unlinked and any existing destination file
+    is left intact.
+    """
+    file = Path(path).expanduser()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
+    temporary: Path | None = None
+    for _ in range(32):
+        candidate = file.parent / f".{file.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, flags, mode)
+            temporary = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd is None or temporary is None:
+        raise OSError(f"Could not allocate temporary file alongside {file}")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload)
+        if file.exists():
+            os.chmod(temporary, stat.S_IMODE(file.stat().st_mode))
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary, file)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+    return file
+
+
+def save_project_bytes(
+    path: str | Path,
+    payload: bytes,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> Path:
+    """Atomically write serialized UTF-8 LF-only project bytes to disk.
+
+    Always writes LF line endings (binary mode) so project files produce
+    identical SHA-256 ``projectVersion`` fingerprints across platforms. Newly
+    created project files default to owner-only ``0o600`` permissions.
+
+    Raises:
+        ValueError: If ``payload`` exceeds :data:`MAX_PROJECT_BYTES`.
+    """
+    if len(payload) > MAX_PROJECT_BYTES:
+        raise ValueError(f"Project exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB save limit")
+    return write_bytes_atomic(path, payload, before_replace=before_replace, mode=0o600)
+
+
+def save_project(path: str | Path, project: dict[str, Any]) -> Path:
+    """Write a project dict to disk as formatted UTF-8 JSON with LF line endings.
+
+    Parent directories are created. The file is written with a trailing LF
+    newline and two-space indentation so it reads, diffs, and hashes
+    identically across platforms.
 
     The write goes to a temporary file alongside the destination and is then
     moved into place, so an interrupted write cannot leave a half-written
@@ -192,32 +288,7 @@ def save_project(path: str | Path, project: dict[str, Any]) -> Path:
     Returns:
         The resolved path written to.
     """
-    file = Path(path).expanduser()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=file.parent, prefix=f".{file.name}.", delete=False
-    )
-    temporary = Path(handle.name)
-    try:
-        with handle:
-            # allow_nan=False so an Infinity/NaN that reached the dict by some
-            # other path fails loudly here rather than being written as a bare
-            # token the app's JSON.parse rejects. Camera fields are already
-            # checked at the setter (see _finite); this is the backstop.
-            # Embedded GeoJSON subtrees are written compactly to match the app's
-            # serializeProject and avoid multi-fold whitespace bloat.
-            handle.write(_serialize_project_value(project, 0) + "\n")
-        # NamedTemporaryFile creates at 0600. Carry the destination's mode over
-        # so re-saving an existing project does not quietly make it private —
-        # the MCP server calls this on every edit, however small. S_IMODE drops
-        # the file-type bits, keeping only the permissions.
-        if file.exists():
-            os.chmod(temporary, stat.S_IMODE(file.stat().st_mode))
-        os.replace(temporary, file)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    return file
+    return save_project_bytes(path, serialize_project_bytes(project))
 
 
 # -- layer lookup -------------------------------------------------------------
@@ -315,6 +386,17 @@ def layer_summary(layer: dict[str, Any]) -> dict[str, Any]:
         url = source.get("url") or (source.get("tiles") or [None])[0]
         if url:
             summary["source"] = _project.redact_url(str(url))
+    streaming = layer.get("streaming")
+    if isinstance(streaming, dict):
+        streaming_url = streaming.get("url")
+        summary["streaming"] = {
+            "protocol": streaming.get("protocol"),
+            **(
+                {"url": _project.redact_url(str(streaming_url))}
+                if isinstance(streaming_url, str) and streaming_url
+                else {}
+            ),
+        }
     geojson = layer.get("geojson")
     if isinstance(geojson, dict):
         features = geojson.get("features")
@@ -372,6 +454,12 @@ def describe_project(project: dict[str, Any]) -> dict[str, Any]:
         "layers": [layer_summary(layer) for layer in layers_of(project) if isinstance(layer, dict)],
         "mapControls": controls,
         **({"bookmarks": bookmark_summary(project)} if project.get("bookmarks") else {}),
+        **({"models": model_summary(project)} if project.get("models") else {}),
+        **(
+            {"appParameters": app_parameter_summary(project)}
+            if project.get("appParameters")
+            else {}
+        ),
     }
 
 
@@ -479,7 +567,7 @@ def add_layer(project: dict[str, Any], layer: dict[str, Any], *, index: int | No
 
     Args:
         project: The project dict (mutated in place).
-        layer: A layer dict from one of the ``project.py`` builders.
+        layer: A layer dict from one of the ``geolibre.project`` builders.
         index: Draw-order position; appended (drawn on top) when omitted.
 
     Returns:
@@ -574,10 +662,64 @@ def duplicate_layer(
 def _drop_layer_references(project: dict[str, Any], layer_id: str) -> None:
     """Scrub a removed layer id from every project part that references it.
 
-    Covers bookmarks, story chapters, split views, dashboard widgets, and
-    Print Layout blocks.
+    Covers bookmarks, story chapters, split views, dashboard widgets, Print
+    Layout blocks, comments, legend config, selection, and identify targets.
     """
     _drop_dashboard_and_print_references(project, layer_id)
+    if project.get("selectedLayerId") == layer_id:
+        project["selectedLayerId"] = None
+    comments = project.get("comments")
+    if isinstance(comments, list):
+        project["comments"] = [
+            comment
+            for comment in comments
+            if not (
+                isinstance(comment, dict)
+                and isinstance(comment.get("anchor"), dict)
+                and comment["anchor"].get("type") == "feature"
+                and comment["anchor"].get("layerId") == layer_id
+            )
+        ]
+    legend = project.get("legend")
+    if isinstance(legend, dict):
+        order = legend.get("order")
+        if isinstance(order, list):
+            legend["order"] = [value for value in order if value != layer_id]
+        overrides = legend.get("overrides")
+        if isinstance(overrides, dict):
+            surviving_ids = {
+                str(layer.get("id"))
+                for layer in layers_of(project)
+                if isinstance(layer, dict) and layer.get("id") is not None
+            }
+            legend["overrides"] = {
+                key: value
+                for key, value in overrides.items()
+                if key in surviving_ids
+                or (key.split("::", 1)[0] if isinstance(key, str) and "::" in key else key)
+                != layer_id
+            }
+        custom_entries = legend.get("customEntries")
+        if isinstance(custom_entries, dict):
+            next_custom = {
+                key: value
+                for key, value in custom_entries.items()
+                if (isinstance(key, str) and key.startswith("custom:")) or key != layer_id
+            }
+            if len(next_custom) != len(custom_entries):
+                if next_custom:
+                    legend["customEntries"] = next_custom
+                else:
+                    legend.pop("customEntries", None)
+    interaction = project.get("interaction")
+    if isinstance(interaction, dict) and "identify" in interaction:
+        identify = interaction["identify"]
+        if isinstance(identify, str) and identify != "all" and identify == layer_id:
+            interaction["identify"] = None
+        elif isinstance(identify, list):
+            remaining = [value for value in identify if value != layer_id]
+            if len(remaining) != len(identify):
+                interaction["identify"] = remaining if remaining else None
     bookmarks = project.get("bookmarks")
     if isinstance(bookmarks, list):
         for bookmark in bookmarks:
@@ -976,6 +1118,68 @@ def classify_layer(
     )
     apply_style(project, str(layer["id"]), fragment)
     return fragment
+
+
+def classify_bivariate_layer(
+    project: dict[str, Any],
+    ref: str,
+    x_field: str,
+    y_field: str,
+    *,
+    grid_size: int = 3,
+    method: str = "quantile",
+    palette: str = "stevens-pink-blue",
+    x_label: str | None = None,
+    y_label: str | None = None,
+    missing_color: str = "#cbd5e1",
+) -> dict[str, Any]:
+    """Symbolize an inlined GeoJSON layer as a 3x3 or 4x4 bivariate choropleth.
+
+    Computes axis breaks and a MapLibre ``case`` expression matching
+    ``classifyBivariateFeatures`` in ``@geolibre/core``, applies the expression
+    via ``vectorStyleMode="expression"``, and stores the structured bivariate
+    specification under ``layer["metadata"]["bivariateStyle"]``.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        x_field: Numeric feature property for the horizontal (X) axis.
+        y_field: Numeric feature property for the vertical (Y) axis.
+        grid_size: ``3`` (3x3) or ``4`` (4x4).
+        method: ``"quantile"`` or ``"equal-interval"``.
+        palette: Curated 3x3 palette id (``"stevens-pink-blue"``,
+            ``"joshua-purple-teal"``, ``"brown-blue"``, ``"viridian-gold"``).
+        x_label: Optional display label for the X axis legend.
+        y_label: Optional display label for the Y axis legend.
+        missing_color: Hex color for features with missing/non-numeric values.
+
+    Returns:
+        Dict containing ``style``, ``bivariate`` metadata, and ``colorExpression``.
+    """
+    layer = find_layer(project, ref)
+    features = _layer_features(layer)
+    if features is None:
+        raise ValueError(
+            f"Layer {layer.get('name', ref)!r} has no inline GeoJSON features to classify"
+        )
+    built = _project.build_bivariate_style(
+        features,
+        x_field,
+        y_field,
+        grid_size=grid_size,
+        method=method,
+        palette=palette,
+        x_label=x_label,
+        y_label=y_label,
+        missing_color=missing_color,
+    )
+    apply_style(project, str(layer["id"]), built["style"])
+    metadata = layer.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        layer["metadata"] = metadata
+    metadata["bivariateStyle"] = copy.deepcopy(built["bivariate"])
+    return built
 
 
 # -- camera and basemap -------------------------------------------------------
@@ -2901,3 +3105,759 @@ def _drop_dashboard_and_print_references(project: dict[str, Any], layer_id: str)
             if layout.get(key) == layer_id:
                 layout[key] = ""
                 layout[flag] = False
+
+
+# -- streaming layers ---------------------------------------------------------
+
+
+def add_streaming_layer(
+    project: dict[str, Any],
+    name: str,
+    protocol: str,
+    url: str,
+    *,
+    topic: str | None = None,
+    entity_id_field: str | None = None,
+    timestamp_field: str | None = None,
+    trail_max_points: int | None = None,
+    max_entities: int | None = None,
+    temporal_window_ms: float | None = None,
+    poll_interval_ms: float | None = None,
+    geofences: list[dict[str, Any]] | None = None,
+    data: Any = None,
+    style: dict[str, Any] | None = None,
+    index: int | None = None,
+) -> str:
+    """Build and add a real-time ``"streaming"`` layer to ``project``.
+
+    Args:
+        project: The project dict (mutated in place).
+        name: Layer display name.
+        protocol: One of ``"websocket"``, ``"sse"``, ``"mqtt"``, ``"sensorthings"``.
+        url: Endpoint URL whose scheme matches ``protocol``.
+        topic: Optional MQTT topic or SensorThings relative path/query.
+        entity_id_field: Optional entity identifier property name.
+        timestamp_field: Optional observation timestamp property name.
+        trail_max_points: Optional max trail positions retained per entity.
+        max_entities: Optional max distinct entities tracked simultaneously.
+        temporal_window_ms: Optional sliding temporal window in milliseconds.
+        poll_interval_ms: Optional SensorThings HTTP polling interval in ms.
+        geofences: Optional list of polygon/circle geofence dicts.
+        data: Optional initial GeoJSON snapshot.
+        style: Optional style overrides merged into the default layer style.
+        index: Optional draw-order position.
+
+    Returns:
+        The id of the added streaming layer.
+    """
+    layer = _project.streaming_layer(
+        name,
+        protocol,
+        url,
+        topic=topic,
+        entity_id_field=entity_id_field,
+        timestamp_field=timestamp_field,
+        trail_max_points=trail_max_points,
+        max_entities=max_entities,
+        temporal_window_ms=temporal_window_ms,
+        poll_interval_ms=poll_interval_ms,
+        geofences=geofences,
+        data=data,
+        **(style or {}),
+    )
+    return add_layer(project, layer, index=index)
+
+
+# -- Model Builder ------------------------------------------------------------
+
+
+def _resolve_model_graph_layer_refs(project: dict[str, Any], graph: dict[str, Any]) -> None:
+    """Resolve input node ``layerId`` names to layer ids when they match uniquely."""
+    layers = [layer for layer in layers_of(project) if isinstance(layer, dict)]
+    known_ids = {str(layer["id"]) for layer in layers if isinstance(layer.get("id"), str)}
+    by_name: dict[str, list[str]] = {}
+    for layer in layers:
+        lid = layer.get("id")
+        lname = layer.get("name")
+        if isinstance(lid, str) and isinstance(lname, str):
+            by_name.setdefault(lname, []).append(lid)
+
+    def _walk(subgraph: dict[str, Any]) -> None:
+        for node in subgraph.get("nodes") or ():
+            if not isinstance(node, dict):
+                continue
+            ref = node.get("layerId")
+            if isinstance(ref, str) and ref not in known_ids:
+                matches = by_name.get(ref)
+                if matches and len(matches) == 1:
+                    node["layerId"] = matches[0]
+            body = node.get("body")
+            if isinstance(body, dict):
+                _walk(body)
+
+    _walk(graph)
+
+
+def model_summary(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return a detached, credential-redacted list of saved Model Builder models."""
+    return [
+        _project.redact_model(model)
+        for model in project.get("models") or []
+        if isinstance(model, dict)
+    ]
+
+
+def add_model(
+    project: dict[str, Any],
+    name: str,
+    *,
+    steps: list[dict[str, Any]] | None = None,
+    graph: dict[str, Any] | None = None,
+    model_id: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Add (or replace, with ``overwrite=True``) a saved Model Builder model.
+
+    Args:
+        project: The project dict (mutated in place).
+        name: Human-readable model name.
+        steps: Optional linear chain of processing steps.
+        graph: Optional Model Builder node-and-edge graph.
+        model_id: Optional explicit model id; a UUID by default.
+        overwrite: Replace an existing model with the same id.
+
+    Returns:
+        The model dict that was stored.
+
+    Raises:
+        ValueError: If the model is invalid or its id already exists when
+            ``overwrite`` is False.
+    """
+    model = _project.processing_model(name, steps=steps, graph=graph, model_id=model_id)
+    if isinstance(model.get("graph"), dict):
+        _resolve_model_graph_layer_refs(project, model["graph"])
+
+    models = project.get("models")
+    if not isinstance(models, list):
+        models = []
+        project["models"] = models
+
+    existing_idx = next(
+        (
+            idx
+            for idx, entry in enumerate(models)
+            if isinstance(entry, dict) and entry.get("id") == model["id"]
+        ),
+        None,
+    )
+    if existing_idx is not None:
+        if not overwrite:
+            raise ValueError(
+                f"a processing model with id {model['id']!r} already exists; "
+                "pass overwrite=True to replace it"
+            )
+        models[existing_idx] = model
+    else:
+        models.append(model)
+    return copy.deepcopy(model)
+
+
+def remove_model(project: dict[str, Any], ref: str | int) -> list[dict[str, Any]]:
+    """Remove a saved processing model by id, name, or 0-based index.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A model id, model name, or 0-based index.
+
+    Returns:
+        The remaining models, as :func:`model_summary` returns them.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one model.
+    """
+    models = [model for model in project.get("models") or [] if isinstance(model, dict)]
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if not 0 <= ref < len(models):
+            raise ValueError(f"model index {ref} is out of range")
+        target = models[ref]
+    else:
+        text = str(ref)
+        matches = [m for m in models if m.get("id") == text] or [
+            m for m in models if m.get("name") == text
+        ]
+        if not matches:
+            raise ValueError(f"no processing model matches {text!r}")
+        if len(matches) > 1:
+            raise ValueError(f"several processing models are named {text!r}; use the id")
+        target = matches[0]
+    remaining = [entry for entry in project.get("models") or [] if entry is not target]
+    if remaining:
+        project["models"] = remaining
+    else:
+        project.pop("models", None)
+    return model_summary(project)
+
+
+# -- appParameters ------------------------------------------------------------
+
+
+def app_parameter_summary(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return a detached, credential-redacted list of ``appParameters`` controls."""
+    return [
+        _project.redact_app_parameter(param)
+        for param in project.get("appParameters") or []
+        if isinstance(param, dict)
+    ]
+
+
+def add_app_parameter(
+    project: dict[str, Any],
+    param_id: str,
+    param_type: str,
+    *,
+    label: str | None = None,
+    description: str | None = None,
+    value: Any = _project._MODEL_UNSET,
+    default_value: Any = _project._MODEL_UNSET,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    step: float | None = None,
+    unit: str | None = None,
+    options: list[Any] | None = None,
+    min_date: str | None = None,
+    max_date: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Add (or replace, with ``overwrite=True``) a reactive ``appParameters`` control.
+
+    Args:
+        project: The project dict (mutated in place).
+        param_id: Stable parameter id (referenced via ``{{id}}`` or bindings).
+        param_type: One of ``"number"``, ``"select"``, ``"boolean"``,
+            ``"date-range"``, ``"aoi"``.
+        label: Optional human-readable control label.
+        description: Optional helper caption.
+        value: Active parameter value.
+        default_value: Default/reset value.
+        min_value: Minimum bound for ``"number"`` parameters.
+        max_value: Maximum bound for ``"number"`` parameters.
+        step: Positive increment for ``"number"`` parameters.
+        unit: Unit suffix for ``"number"`` parameters.
+        options: Option list for ``"select"`` parameters.
+        min_date: Earliest ISO date for ``"date-range"`` parameters.
+        max_date: Latest ISO date for ``"date-range"`` parameters.
+        overwrite: Replace an existing parameter with the same id.
+
+    Returns:
+        The stored ``AppParameter`` dict.
+    """
+    param = _project.app_parameter(
+        param_id,
+        param_type,
+        label=label,
+        description=description,
+        value=value,
+        default_value=default_value,
+        min_value=min_value,
+        max_value=max_value,
+        step=step,
+        unit=unit,
+        options=options,
+        min_date=min_date,
+        max_date=max_date,
+    )
+    params = project.get("appParameters")
+    if not isinstance(params, list):
+        params = []
+        project["appParameters"] = params
+
+    existing_idx = next(
+        (
+            idx
+            for idx, entry in enumerate(params)
+            if isinstance(entry, dict) and entry.get("id") == param["id"]
+        ),
+        None,
+    )
+    if existing_idx is not None:
+        if not overwrite:
+            raise ValueError(
+                f"an app parameter with id {param['id']!r} already exists; "
+                "pass overwrite=True to replace it"
+            )
+        params[existing_idx] = param
+    else:
+        params.append(param)
+    return copy.deepcopy(param)
+
+
+def set_app_parameters(
+    project: dict[str, Any], parameters: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Replace the project's ``appParameters`` list with validated controls.
+
+    Passing an empty list clears ``appParameters`` from the project.
+    """
+    if not isinstance(parameters, (list, tuple)):
+        raise ValueError("parameters must be a list of app parameter objects")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for spec in parameters:
+        param = _project.coerce_app_parameter(spec)
+        if param["id"] in seen_ids:
+            raise ValueError(f"duplicate app parameter id: {param['id']!r}")
+        seen_ids.add(param["id"])
+        normalized.append(param)
+    if normalized:
+        project["appParameters"] = normalized
+    else:
+        project.pop("appParameters", None)
+    return app_parameter_summary(project)
+
+
+def remove_app_parameter(project: dict[str, Any], param_id: str) -> list[dict[str, Any]]:
+    """Remove an ``appParameters`` control by id.
+
+    Raises:
+        ValueError: If no parameter with ``param_id`` exists.
+    """
+    if not isinstance(param_id, str) or not param_id.strip():
+        raise ValueError("param_id must be a non-empty string")
+    params = [p for p in project.get("appParameters") or [] if isinstance(p, dict)]
+    if not any(p.get("id") == param_id for p in params):
+        raise ValueError(f"no app parameter with id {param_id!r}")
+    remaining = [
+        entry
+        for entry in project.get("appParameters") or []
+        if not (isinstance(entry, dict) and entry.get("id") == param_id)
+    ]
+    if remaining:
+        project["appParameters"] = remaining
+    else:
+        project.pop("appParameters", None)
+    return app_parameter_summary(project)
+
+
+# -- quickFilters & layer.derivation ------------------------------------------
+
+_VECTOR_TOOL_LAYER_PARAM_KEYS = _project.VECTOR_TOOL_LAYER_PARAM_KEYS
+
+
+def _resolve_optional_layer_id(project: dict[str, Any], ref: str) -> str:
+    """Resolve *ref* by exact layer id first, then unique layer name, else preserve *ref*."""
+    layers = [layer for layer in layers_of(project) if isinstance(layer, dict)]
+    for layer in layers:
+        if layer.get("id") == ref:
+            return ref
+    by_name = [layer for layer in layers if layer.get("name") == ref]
+    if len(by_name) == 1 and isinstance(by_name[0].get("id"), str):
+        return by_name[0]["id"]
+    if len(by_name) > 1:
+        raise ValueError(f"several layers are named {ref!r}; pass the layer id instead")
+    return ref
+
+
+def _resolve_optional_model_id(project: dict[str, Any], ref: str) -> str:
+    """Resolve *ref* by exact model id first, then unique model name, else preserve *ref*."""
+    models: list[dict[str, Any]] = []
+    for key in ("models", "processingModels"):
+        raw = project.get(key)
+        if isinstance(raw, list):
+            models.extend(m for m in raw if isinstance(m, dict))
+    for model in models:
+        if model.get("id") == ref:
+            return ref
+    by_name = [m for m in models if m.get("name") == ref]
+    if len(by_name) == 1 and isinstance(by_name[0].get("id"), str):
+        return by_name[0]["id"]
+    if len(by_name) > 1:
+        raise ValueError(f"several models are named {ref!r}; pass the model id instead")
+    return ref
+
+
+def quick_filter_summary(project: dict[str, Any], ref: str) -> list[dict[str, Any]]:
+    """Return a detached list of ``quickFilters`` configured on one layer."""
+    layer = find_layer(project, ref)
+    return [
+        copy.deepcopy(entry) for entry in layer.get("quickFilters") or [] if isinstance(entry, dict)
+    ]
+
+
+def add_quick_filter(
+    project: dict[str, Any],
+    ref: str,
+    field: str,
+    kind: str,
+    *,
+    filter_id: str | None = None,
+    enabled: bool | None = None,
+    values: list[Any] | None = None,
+    include_blank: bool | None = None,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    date_kind: str | None = None,
+    operator: str | None = None,
+    text: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Add (or replace, with ``overwrite=True``) a ``quickFilters`` control on a layer."""
+    layer = find_layer(project, ref)
+    qf = _project.quick_filter(
+        field,
+        kind,
+        filter_id=filter_id,
+        enabled=enabled,
+        values=values,
+        include_blank=include_blank,
+        min_value=min_value,
+        max_value=max_value,
+        start=start,
+        end=end,
+        date_kind=date_kind,
+        operator=operator,
+        text=text,
+    )
+    filters = layer.get("quickFilters")
+    if not isinstance(filters, list):
+        filters = []
+        layer["quickFilters"] = filters
+
+    existing_idx = next(
+        (
+            idx
+            for idx, entry in enumerate(filters)
+            if isinstance(entry, dict) and entry.get("id") == qf["id"]
+        ),
+        None,
+    )
+    if existing_idx is not None:
+        if not overwrite:
+            raise ValueError(
+                f"a quick filter with id {qf['id']!r} already exists on layer "
+                f"{layer.get('name', ref)!r}; pass overwrite=True to replace it"
+            )
+        filters[existing_idx] = qf
+    else:
+        filters.append(qf)
+    return copy.deepcopy(qf)
+
+
+def set_quick_filters(
+    project: dict[str, Any], ref: str, filters: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Replace a layer's ``quickFilters`` list with validated controls.
+
+    Passing an empty list clears ``quickFilters`` from the layer.
+    """
+    layer = find_layer(project, ref)
+    if not isinstance(filters, (list, tuple)):
+        raise ValueError("filters must be a list of quick filter objects")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for spec in filters:
+        qf = _project.coerce_quick_filter(spec)
+        if qf["id"] in seen_ids:
+            raise ValueError(f"duplicate quick filter id: {qf['id']!r}")
+        seen_ids.add(qf["id"])
+        normalized.append(qf)
+    if normalized:
+        layer["quickFilters"] = normalized
+    else:
+        layer.pop("quickFilters", None)
+    return quick_filter_summary(project, str(layer["id"]))
+
+
+def remove_quick_filter(
+    project: dict[str, Any], ref: str, filter_ref: str | int
+) -> list[dict[str, Any]]:
+    """Remove a layer's quick filter by id, unique field name, or 0-based index."""
+    layer = find_layer(project, ref)
+    filters = [entry for entry in layer.get("quickFilters") or [] if isinstance(entry, dict)]
+    if isinstance(filter_ref, int) and not isinstance(filter_ref, bool):
+        if not 0 <= filter_ref < len(filters):
+            raise ValueError(f"quick filter index {filter_ref} is out of range")
+        target = filters[filter_ref]
+    else:
+        text = str(filter_ref)
+        matches = [entry for entry in filters if entry.get("id") == text] or [
+            entry for entry in filters if entry.get("field") == text
+        ]
+        if not matches:
+            raise ValueError(f"no quick filter matches {text!r}")
+        if len(matches) > 1:
+            raise ValueError(f"several quick filters target field {text!r}; use the id")
+        target = matches[0]
+    remaining = [entry for entry in layer.get("quickFilters") or [] if entry is not target]
+    if remaining:
+        layer["quickFilters"] = remaining
+    else:
+        layer.pop("quickFilters", None)
+    return quick_filter_summary(project, str(layer["id"]))
+
+
+def set_layer_derivation(
+    project: dict[str, Any],
+    ref: str,
+    kind: str | None = None,
+    *,
+    tool_id: str | None = None,
+    parameters: dict[str, Any] | None = None,
+    parameter_bindings: dict[str, str] | None = None,
+    sql: str | None = None,
+    engine: str = "duckdb",
+    upstream_layer_ids: list[str] | None = None,
+    parameter_ids: list[str] | None = None,
+    model_id: str | None = None,
+    output_node_id: str | None = None,
+    auto_update: bool = True,
+) -> dict[str, Any] | None:
+    """Attach, update, or clear a reactive ``derivation`` spec on one layer.
+
+    Passing ``kind=None`` clears ``layer["derivation"]`` and returns ``None``.
+    For ``"vector-tool"``, layer-valued keys in ``parameters`` (``layer``,
+    ``layers``, ``overlay``, etc.) resolve unique layer display names to layer
+    ids (exact ids take precedence). For ``"sql-query"``, ``upstream_layer_ids``
+    resolve the same way. For ``"model-graph"``, ``model_id`` resolves exact
+    model ids first and unique model names second.
+
+    Note: the stored ``layer["derivation"]`` preserves raw URLs/tokens so local
+    execution remains functional; the returned copy is redacted via
+    ``_redact_config``, ``validate_project`` flags credentials inside
+    ``derivation``, and ``redact_credentials`` scrubs them on publish/export.
+    """
+    layer = find_layer(project, ref)
+    if kind is None:
+        extra = [
+            name
+            for name, val in (
+                ("tool_id", tool_id),
+                ("parameters", parameters),
+                ("parameter_bindings", parameter_bindings),
+                ("sql", sql),
+                ("upstream_layer_ids", upstream_layer_ids),
+                ("parameter_ids", parameter_ids),
+                ("model_id", model_id),
+                ("output_node_id", output_node_id),
+            )
+            if val is not None
+        ]
+        if engine != "duckdb":
+            extra.append("engine")
+        if auto_update is not True:
+            extra.append("auto_update")
+        if extra:
+            raise ValueError(
+                "set_layer_derivation(..., kind=None) clears the derivation and cannot be "
+                f"combined with {', '.join(extra)}; specify kind='vector-tool', 'sql-query', "
+                "or 'model-graph'."
+            )
+        layer.pop("derivation", None)
+        return None
+
+    resolved_parameters = copy.deepcopy(parameters) if isinstance(parameters, dict) else parameters
+    if kind == "vector-tool" and isinstance(resolved_parameters, dict):
+        for key in list(resolved_parameters):
+            if key not in _VECTOR_TOOL_LAYER_PARAM_KEYS:
+                continue
+            val = resolved_parameters[key]
+            if isinstance(val, str) and val.strip() and not val.startswith("$param:"):
+                resolved_parameters[key] = _resolve_optional_layer_id(project, val.strip())
+            elif isinstance(val, list):
+                resolved_parameters[key] = [
+                    _resolve_optional_layer_id(project, item.strip())
+                    if isinstance(item, str) and item.strip() and not item.startswith("$param:")
+                    else item
+                    for item in val
+                ]
+
+    resolved_upstreams = upstream_layer_ids
+    if kind == "sql-query" and isinstance(upstream_layer_ids, (list, tuple)):
+        resolved_upstreams = [
+            _resolve_optional_layer_id(project, uid.strip())
+            if isinstance(uid, str) and uid.strip()
+            else uid
+            for uid in upstream_layer_ids
+        ]
+
+    resolved_model_id = model_id
+    if kind == "model-graph" and isinstance(model_id, str) and model_id.strip():
+        resolved_model_id = _resolve_optional_model_id(project, model_id.strip())
+
+    spec = _project.layer_derivation(
+        kind,
+        tool_id=tool_id,
+        parameters=resolved_parameters,
+        parameter_bindings=parameter_bindings,
+        sql=sql,
+        engine=engine,
+        upstream_layer_ids=resolved_upstreams,
+        parameter_ids=parameter_ids,
+        model_id=resolved_model_id,
+        output_node_id=output_node_id,
+        auto_update=auto_update,
+    )
+    layer["derivation"] = spec
+    return _project._redact_config(spec)
+
+
+# Shared geometry and local-vector helpers
+
+
+def flatten_positions(coords: Any, out: list[tuple[float, float]]) -> None:
+    """Collect finite 2D ``(x, y)`` positions from nested GeoJSON coordinate arrays."""
+    if not isinstance(coords, list) or not coords:
+        return
+    first = coords[0]
+    if isinstance(first, (int, float)) and not isinstance(first, bool):
+        if len(coords) >= 2:
+            second = coords[1]
+            if isinstance(second, (int, float)) and not isinstance(second, bool):
+                try:
+                    x = float(first)
+                    y = float(second)
+                except OverflowError:
+                    return
+                if math.isfinite(x) and math.isfinite(y):
+                    out.append((x, y))
+        return
+    for item in coords:
+        flatten_positions(item, out)
+
+
+def _collect_geometry_positions(geom: Any, out: list[tuple[float, float]]) -> None:
+    """Recursively collect finite 2D positions from a GeoJSON geometry or collection."""
+    if not isinstance(geom, dict):
+        return
+    if geom.get("type") == "GeometryCollection":
+        for child in geom.get("geometries") or ():
+            _collect_geometry_positions(child, out)
+    else:
+        flatten_positions(geom.get("coordinates"), out)
+
+
+def feature_bbox(feature: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """Compute the ``(minx, miny, maxx, maxy)`` bounding box of a GeoJSON feature."""
+    geom = feature.get("geometry")
+    if not isinstance(geom, dict):
+        return None
+    pts: list[tuple[float, float]] = []
+    _collect_geometry_positions(geom, pts)
+    if not pts:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def read_local_vector(
+    path: Any,
+    data_format: str | None = None,
+    source_layer: str | None = None,
+) -> dict[str, Any]:
+    """Read a local vector file into an EPSG:4326 GeoJSON FeatureCollection via GeoPandas.
+
+    GeoPandas is imported lazily so the rest of the package works without it.
+
+    Args:
+        path: Filesystem path to a vector file (Shapefile, GeoParquet,
+            FlatGeobuf, GeoPackage, KML, ...).
+        data_format: Optional format hint (e.g. ``"parquet"``) that overrides
+            filename-suffix detection.
+        source_layer: Optional layer/table name for multi-layer containers such
+            as a GeoPackage.
+
+    Returns:
+        A GeoJSON FeatureCollection dict in EPSG:4326.
+
+    Raises:
+        ValueError: If the file does not exist or, after conversion to GeoJSON,
+            exceeds the 50 MB size limit.
+        ImportError: If GeoPandas is not installed.
+    """
+    file_path = Path(str(path)).expanduser()
+    if not file_path.exists():
+        raise ValueError(f"Vector file not found: {path}")
+    try:
+        import geopandas
+    except ImportError as exc:
+        raise ImportError(
+            "Reading a local vector file requires GeoPandas. Install it with "
+            "`pip install geopandas`, or pass a URL to a hosted dataset instead."
+        ) from exc
+    is_parquet = (data_format or "").lower() in ("parquet", "geoparquet") or (
+        file_path.suffix.lower() in (".parquet", ".geoparquet", ".pq")
+    )
+    if is_parquet:
+        if source_layer is not None:
+            warnings.warn(
+                "source_layer is ignored for (Geo)Parquet files; it only applies "
+                "to multi-layer containers such as GeoPackage.",
+                stacklevel=2,
+            )
+        gdf = geopandas.read_parquet(file_path)
+    else:
+        from ._datasets import safe_gdal_env
+
+        with safe_gdal_env():
+            gdf = geopandas.read_file(
+                file_path, **({"layer": source_layer} if source_layer else {})
+            )
+    if gdf.crs is not None:
+        gdf = gdf.to_crs(epsg=4326)
+    geojson = gdf.to_json()
+    if len(geojson.encode("utf-8")) > _project._MAX_GEOJSON_BYTES:
+        raise ValueError(
+            f"Vector file exceeds the 50 MB GeoJSON size limit after conversion: {path}"
+        )
+    return json.loads(geojson)
+
+
+def reject_vrt_file(file: Path) -> None:
+    """Reject GDAL/OGR VRT files by suffix or XML root element before GDAL opens them."""
+    from ._datasets import reject_vrt_file as _reject_vrt_file
+
+    _reject_vrt_file(file)
+
+
+def load_vector_file_collection(
+    src: Path,
+    *,
+    data_format: str | None = None,
+    source_layer: str | None = None,
+    lon_field: str | None = None,
+    lat_field: str | None = None,
+) -> dict[str, Any]:
+    """Load a local vector file into a bounded EPSG:4326 GeoJSON FeatureCollection."""
+    from ._datasets import load_vector_file_collection as _load_vector_file_collection
+
+    return _load_vector_file_collection(
+        src,
+        data_format=data_format,
+        source_layer=source_layer,
+        lon_field=lon_field,
+        lat_field=lat_field,
+        max_file_bytes=MAX_PROJECT_BYTES,
+    )
+
+
+def inspect_dataset_file(
+    file: Path,
+    *,
+    layer_name: str | None = None,
+    lon_field: str | None = None,
+    lat_field: str | None = None,
+    sample_rows: int = 5,
+) -> dict[str, Any]:
+    """Inspect a local vector or raster geospatial file and return bounded metadata."""
+    from ._datasets import inspect_dataset_file as _inspect_dataset_file
+
+    return _inspect_dataset_file(
+        file,
+        layer_name=layer_name,
+        lon_field=lon_field,
+        lat_field=lat_field,
+        sample_rows=sample_rows,
+        max_file_bytes=MAX_PROJECT_BYTES,
+    )

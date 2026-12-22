@@ -1,6 +1,7 @@
 import {
   isStyleLibraryTargetLayer,
   styleValue,
+  supportsServerSavedViews,
   useAppStore,
   type GeoLibreLayer,
   type LabelStyle,
@@ -26,8 +27,10 @@ import { PasteStyleDialog } from "../PasteStyleDialog";
 import { PopupSection } from "../PopupSection";
 import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
+import { SavedViewSection } from "../SavedViewSection";
 import { VirtualFieldsSection } from "../VirtualFieldsSection";
 import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
+import { BivariateCartographySection } from "./BivariateCartographySection";
 import { DiagramSection } from "./DiagramSection";
 import { Elevation3dControls } from "./Elevation3dControls";
 import { ExtrusionControls } from "./ExtrusionControls";
@@ -480,6 +483,15 @@ export function VectorStylePanel({
                   {diagramControls}
                 </>
               )}
+              {hasVectorPaintControls && layer.geojson && numericPropertyOptions.length >= 2 && (
+                <>
+                  <Separator />
+                  <BivariateCartographySection
+                    layer={layer}
+                    numericPropertyOptions={numericPropertyOptions}
+                  />
+                </>
+              )}
               {showGeneratorControls && (
                 <>
                   <Separator />
@@ -564,6 +576,15 @@ export function VectorStylePanel({
             <>
               <Separator />
               <EditorTrackingSection key={`et-${layer.id}`} layer={layer} />
+            </>
+          ) : null}
+          {/* Saved views apply only to server-backed per-request layers
+              (such as PostGIS tables served through the sidecar). Client-resident
+              layers cannot enforce a server predicate and never show this section. */}
+          {supportsServerSavedViews(layer) ? (
+            <>
+              <Separator />
+              <SavedViewSection key={`sv-${layer.id}`} layer={layer} />
             </>
           ) : null}
         </div>

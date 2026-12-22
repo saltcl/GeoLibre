@@ -9,7 +9,7 @@ import {
   type DecompressFunc,
   type Source,
 } from "pmtiles";
-import { PMTILES_PROTOCOL, remotePMTilesArchive } from "./pmtiles-layer";
+import { PMTILES_PROTOCOL, remotePMTilesArchive, stripPMTilesProtocol } from "./pmtiles-layer";
 
 // The process-wide `pmtiles://` archive registry.
 //
@@ -47,6 +47,20 @@ export function ensurePMTilesProtocol(url: string): void {
   if (!protocol.tiles.has(key)) {
     protocol.add(remotePMTilesArchive(key));
   }
+}
+
+/**
+ * Replaces a cached remote `PMTiles` instance with a fresh one so a source
+ * reload (for example after authorizing a previously denied local folder)
+ * re-fetches the archive header and directories instead of reusing stale state.
+ * In-memory / caller-owned archives registered via `registerPMTilesArchive` or
+ * `registerPMTilesSource` are left untouched.
+ */
+export function resetRemotePMTilesArchive(url: string): void {
+  const protocol = getSharedPMTilesProtocol();
+  const key = stripPMTilesProtocol(url);
+  if (getRegisteredPMTilesArchiveKeys().has(key)) return;
+  protocol.tiles.set(key, remotePMTilesArchive(key));
 }
 
 /**
@@ -206,10 +220,4 @@ function isMapLibreProtocolRegistered(): boolean {
       }
     ).REGISTERED_PROTOCOLS?.[PMTILES_PROTOCOL],
   );
-}
-
-function stripPMTilesProtocol(url: string): string {
-  return url.startsWith(`${PMTILES_PROTOCOL}://`)
-    ? url.slice(`${PMTILES_PROTOCOL}://`.length)
-    : url;
 }

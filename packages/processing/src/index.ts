@@ -62,6 +62,7 @@ export {
   disposeVectorToolWorker,
   VECTOR_TOOL_WORKER_IDLE_MS,
   WORKER_VECTOR_TOOL_IDS,
+  type RunAlgorithmOptions,
 } from "./vector-tool-runner";
 export {
   NETWORK_TOOLS,
@@ -75,13 +76,45 @@ export {
 export {
   LocalNetwork,
   buildLocalNetwork,
+  createNetworkSearchBudget,
+  getNetworkSearchEngine,
+  MAX_NETWORK_ADJACENCY_VISITS,
+  NETWORK_SEARCH_CHUNK,
   parseDirection,
+  setNetworkSearchEngine,
+  turnRulesActive,
   type LocalNetworkOptions,
   type NetworkCostMode,
   type NetworkDirection,
   type NetworkEdge,
   type NetworkPath,
+  type NetworkSearchBudget,
+  type NetworkSearchEngine,
+  type NetworkSearchOptions,
+  type NetworkSearchRun,
+  type NetworkSearchStop,
+  type NetworkSearchYield,
+  type SearchResult,
+  type TurnRules,
+  type TurnTableEntry,
+  type UTurnPolicy,
 } from "./local-network";
+export {
+  createWasmNetworkEngine,
+  loadWasmNetworkEngine,
+  installWasmNetworkEngine,
+  type RoutingWasmModule,
+} from "./local-network-wasm";
+export {
+  resolveLayerVectorSource,
+  geoArrowFeatureCoord,
+  geoArrowFeatureCoords,
+  geoArrowPolygonBBoxes,
+  geoArrowSubsetBBox,
+  scanGeoArrowFields,
+  type GeoArrowPolygonIndex,
+  type LayerVectorSource,
+} from "./geoarrow-input";
 export {
   STATISTICS_TOOLS,
   getStatisticsTool,
@@ -234,6 +267,28 @@ export {
   type TransitionParams,
 } from "./raster-change";
 export {
+  cutFill,
+  cellAreasByRow,
+  formatCutFillSummary,
+  isGeographicRaster,
+  projectedAreaScale,
+  projectedMetersPerUnit,
+  CUT_FILL_NODATA,
+  type CutFillParams,
+  type CutFillSummary,
+} from "./raster-volume";
+export {
+  buildHeightGrid,
+  buildingHeight,
+  buildingShadows,
+  castShadows,
+  MAX_SHADOW_CELLS,
+  SHADOW_NODATA,
+  type BuildingShadowParams,
+  type HeightGrid,
+} from "./raster-shadow";
+export { clearSkyDni, localTimeToUtc, sunPosition, type SunPosition } from "./solar-position";
+export {
   sarDbConvert,
   speckleFilter,
   dualPolRgb,
@@ -275,8 +330,11 @@ export {
 } from "./raster-warp";
 export {
   CLIENT_RASTER_TOOL_IDS,
+  DEFAULT_RASTER_STRIP_ROWS,
+  STRIP_STREAMABLE_RASTER_TOOLS,
   TERRAIN_NODATA,
   supportsClientRaster,
+  supportsStripStreamedRaster,
   readRasterData,
   estimateRasterDataBytes,
   MAX_CLIENT_RASTER_BYTES,
@@ -285,6 +343,7 @@ export {
   writeRasterBands,
   runRasterToolClient,
   runRasterToolClientAsync,
+  runRasterToolStripStreamed,
   rasterToolTakesVectorInput,
   hillshade,
   slope,
@@ -298,6 +357,9 @@ export {
   type ClientRasterResult,
   type ClientToolInputs,
   type ClientToolResult,
+  type ClientToolProgress,
+  type ClientToolRunOptions,
+  type StripStreamedRasterOptions,
   type HillshadeParams,
   type SlopeParams,
   type ClipExtentParams,
@@ -307,10 +369,14 @@ export {
   type FocalStatistic,
 } from "./raster-client";
 export {
+  runRasterToolFromBytesInBackground,
+  runRasterToolInBackground,
+  type RasterToolBackgroundOptions,
+} from "./raster-tool-runner";
+export {
   LOCAL_SIDECAR_URL,
   checkSidecarHealth,
   setSidecarAuthToken,
-  setSidecarRelayAccess,
   setSidecarFetch,
   clearRemoteWhiteboxCatalogSnapshotCache,
   cancelConversionJob,
@@ -342,6 +408,7 @@ export {
   writeVectorToSource,
   fetchPostgisStatus,
   listPostgisTables,
+  listPostgisViews,
   readPostgisTable,
   writePostgisTable,
   fetchMssqlStatus,
@@ -400,10 +467,14 @@ export {
   type WriteVectorToSourceResult,
   type PostgisStatus,
   type PostgisTableInfo,
+  type PostgisSavedViewSummary,
+  type PostgisViewsResponse,
   type ReadPostgisTableRequest,
   type ReadPostgisTableResult,
   type WritePostgisTableRequest,
   type WritePostgisTableResult,
+  PostgisRequestError,
+  VectorWriteRejectedError,
   PostgisWriteRejectedError,
   type MssqlAuthMethod,
   type MssqlStatus,
@@ -493,6 +564,20 @@ export {
   isTiff,
 } from "./wasm-client";
 export {
+  MAX_WASM_RASTER_INPUT_BYTES,
+  MAX_WASM_BINARY_INPUT_BYTES,
+  MAX_WASM_RASTER_SAMPLES,
+  WasmInputTooLargeError,
+  inspectTiffDimensions,
+  readBoundedResponseBytes,
+  validateWasmBinaryInput,
+  wasmByteLimitError,
+  wasmByteLimitForKind,
+  wasmSampleLimitError,
+  type TiffDimensions,
+  type WasmBinaryInputKind,
+} from "./wasm-input-limits";
+export {
   initCogWasm,
   readGeoTiffInfo,
   isTiledGeoTiff,
@@ -543,7 +628,7 @@ export {
   type SegmentMask,
   type SegmentEverythingOptions,
 } from "./segment-everything";
-export { isOrtAvailable } from "./ort";
+export { isOrtAvailable, loadOrt } from "./ort";
 export {
   extractCogSubset,
   extractWmsSubset,
@@ -554,10 +639,18 @@ export {
 } from "./raster-subset";
 
 export {
+  StaticRTree,
+  UnitSphereKdTree,
+  centralAngleToChordSq,
+  chordSqToCentralAngle,
+} from "./spatial-index";
+
+export {
   assembleTerrainDem,
   computeViewshed,
   computeViewshedAsync,
   decodeTerrariumElevation,
+  TERRARIUM_TILE_URL,
   viewshedToRgba,
   MAX_VIEWSHED_RADIUS_METERS,
   MIN_VIEWSHED_RADIUS_METERS,
@@ -567,14 +660,49 @@ export {
   type ViewshedResult,
 } from "./terrain-viewshed";
 export {
-  computeLineOfSight,
+  compositeWmtsElevationTiles,
+  createTileTerrainProvider,
+  createWmtsLayerTerrainProvider,
+  decodeElevationRgba,
+  decodeElevationTileBytes,
+  decodeGeoTiffTileBytes,
+  decodeMapboxTerrainElevation,
+  decodeMapboxTerrainRgba,
+  decodeTerrariumRgba,
+  formatTerrainTileUrl,
+  TerrainSourceError,
+  wmtsEffectiveMaxZoom,
+  DEFAULT_TERRAIN_TILE_TIMEOUT_MS,
+  type DecodedElevationTile,
+  type TerrainElevationProvider,
+  type TerrainElevationSourceMetadata,
+  type TerrainSourceErrorCode,
+  type TerrainSourceErrorParams,
+  type TerrainTileBytesFetcher,
+  type TerrainTileEncoding,
+  type TileTerrainProviderOptions,
+  type WmtsLayerTerrainProviderOptions,
+} from "./terrain-source";
+export {
   curvatureDrop,
+  horizonDistance,
+  resolveCurvature,
+  DEFAULT_REFRACTION_COEFFICIENT,
+  EARTH_RADIUS_METERS,
+  MAX_EARTH_RADIUS_METERS,
+  MAX_REFRACTION_COEFFICIENT,
+  MIN_EARTH_RADIUS_METERS,
+  MIN_REFRACTION_COEFFICIENT,
+  type CurvatureOptions,
+  type ResolvedCurvature,
+} from "./earth-curvature";
+export {
+  computeLineOfSight,
   fetchLineOfSightProfile,
   greatCircleDistance,
   sampleGreatCircleProfile,
   DEFAULT_LOS_OBSERVER_HEIGHT_METERS,
   DEFAULT_LOS_TARGET_HEIGHT_METERS,
-  DEFAULT_REFRACTION_COEFFICIENT,
   MAX_LINE_OF_SIGHT_METERS,
   MIN_LINE_OF_SIGHT_METERS,
   type LineOfSightOptions,
@@ -585,6 +713,23 @@ export {
   type LngLat as LineOfSightPoint,
   type ProfileSample,
 } from "./line-of-sight";
+export {
+  analyzeSunObstruction,
+  destinationPoint,
+  evaluateSunObstruction,
+  DEFAULT_SUN_OBSERVER_HEIGHT_METERS,
+  DEFAULT_SUN_OBSTRUCTION_DISTANCE_METERS,
+  MAX_SUN_OBSTRUCTION_DISTANCE_METERS,
+  MIN_SUN_OBSTRUCTION_DISTANCE_METERS,
+  type AnalyzeSunObstructionOptions,
+  type EvaluateSunObstructionOptions,
+  type SunHorizonPoint,
+  type SunObstructionObserverInfo,
+  type SunObstructionResult,
+  type SunObstructionSamplingInfo,
+  type SunObstructionStatus,
+  type SunObstructionUndeterminedReason,
+} from "./sun-obstruction";
 export {
   INPUT_NODE_PORT,
   OUTPUT_NODE_PORT,

@@ -39,6 +39,8 @@ sharing.
 
 ```python
 m.add_geojson(data, name="GeoJSON", **style)          # URL, path, or a dict
+m.add_sql_query_layer(data, sql, name="SQL query", **style)  # result snapshot; SQL runs on app Refresh
+m.add_zarr(url, variable, icechunk_branch="main", selector={"time": {"selected": 0, "type": "index"}})  # public HTTP(S) Icechunk; omit branch for plain Zarr
 m.add_gdf(gdf, name="GeoDataFrame", column=None)      # GeoPandas
 m.add_data(data, column=None, name="Data")            # dispatches on the format
 m.add_vector(data, name="Vector", render_mode="geojson", data_format=None)
@@ -67,6 +69,10 @@ m.add_wms(endpoint, layers, name, version="1.1.1", crs=None, bounds=None)
 # drawn only by the desktop app (blank on the web)
 m.add_wmts(endpoint, name, bounds=None)
 m.add_wfs(endpoint, type_name, max_features=1000)
+m.add_arcgis_layer(url, name="ArcGIS Layer", service="map", tiled=False)
+# tiled=True validates a public Web Mercator image cache; sublayers and rendering rules need tiled=False
+# Public metadata reads: 2 MiB limit, 30-second socket inactivity timeout; elapsed time is checked between reads; raw LERC caches are refused.
+m.add_arcgis_vector_tile_layer(url, name=None)    # VectorTileServer with its own style, read once and stored
 m.add_lidar(url, name=None)                          # LAS/LAZ/COPC/EPT point cloud by URL
 m.add_icesat2(path, bbox=None, fields=None)          # ICESat-2 ATL06/ATL08 footprints (geolibre[spaceborne])
 m.add_gedi(path, bbox=None, fields=None)             # GEDI L2A/L2B/L4A shots (geolibre[spaceborne])
@@ -297,6 +303,10 @@ These write the project, so they work headless too:
 ```python
 m.set_labels("Cities", "name", size=14, halo_width=2, anchor="top")
 m.set_layer_filter("Cities", [">=", ["get", "pop"], 100000])   # None clears
+m.add_quick_filter("Cities", "state", "categorical", values=["TN"])
+m.set_layer_derivation("Buffers", "vector-tool", tool_id="buffer",
+                       parameters={"layer": "Cities", "distance": 5})
+m.classify_bivariate_layer("Counties", "income", "edu", grid_size=3)
 m.set_floor_picker("Rooms", "level", "0", mode="below")  # on-map floor picker
 m.set_plugin_state("maplibre-gl-graticule", {...})  # a plugin's own saved state
 
@@ -332,6 +342,7 @@ m.get_features(layer)
 m.get_selected_features(); m.get_drawn_features(); m.user_rois
 m.on_click(fn); m.on_selection_change(fn); m.on_layer_change(fn)
 m.to_image()                                    # a PNG of the rendered map
+m.to_html("light.html", mode="maplibre")        # a lightweight page, without the app
 m.list_algorithms(); m.run_algorithm(...)       # client-side processing
 m.list_whitebox_tools(); m.run_whitebox_tool(...)
 m.run_model_builder(...)
@@ -374,3 +385,47 @@ pane, primary first. Existing pane IDs, cameras, and visibility overrides surviv
 layout resizing. Save the project normally to preserve `primaryRenderer` and
 each secondary pane's `viewKind`. `DashMap(renderer="cesium")` selects the same
 initial renderer; Dash callbacks can update these fields through `project`.
+
+## Dash component (`DashMap`)
+
+`from geolibre import DashMap` embeds GeoLibre in Plotly Dash layouts with
+parity for map chrome toggles (`toolbar`, `layer_panel`, `style_panel`,
+`status_bar`, plus `GEOLIBRE_*` environment defaults) and live read-only
+callback event inputs (`clickData`, `selectionData`, and `viewData`, updated
+when the map camera settles with `center`, `zoom`, `bearing`, `pitch`, and
+`bounds`).
+
+```python
+from geolibre import DashMap
+
+dm = DashMap(
+    center=(-119.0, 39.8),
+    zoom=12,
+    basemap="dark",
+    layout="embed",
+    theme="dark",
+    toolbar=False,
+    layer_panel=True,
+    style_panel=False,
+    status_bar=False,
+)
+```
+
+## Headless CLI
+
+The `geolibre` command runs CI/CD map pipelines without a browser:
+
+```bash
+geolibre validate project.geolibre.json --strict
+geolibre run project.geolibre.json -o output.geolibre.json --param min_score=80
+geolibre render project.geolibre.json -o map.png --width 1200 --height 800
+geolibre export-html project.geolibre.json -o map.html --title "Demo" --theme dark --no-toolbar
+geolibre convert data.csv data.geojson --lon-field lng --lat-field lat
+geolibre diff before.geolibre.json after.geolibre.json --image-before before.png \
+  --image-after after.png --tolerance 0.01 --channel-threshold 2 --json
+```
+
+`geolibre run` executes both linear `steps` pipelines and directed
+`ProcessingModelGraph` DAGs (`nodes` and `edges`, including branching and
+diamond topologies) in topological order with `$param:<name>` binding
+substitution, cycle detection, and multi-output layer materialization.

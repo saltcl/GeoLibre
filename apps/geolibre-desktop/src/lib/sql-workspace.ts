@@ -1,4 +1,4 @@
-import type { GeoLibreLayer } from "@geolibre/core";
+import { getLayerFieldNames, materializeLayerGeoJson, type GeoLibreLayer } from "@geolibre/core";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import {
   DuckDBDataProtocol,
@@ -23,11 +23,16 @@ import {
   prepareGeoJsonForStRead,
 } from "./duckdb-geometry";
 import { collectQueryDataSources } from "./sql-data-sources";
-import { maskSqlLiterals, resolveCloudUrls } from "./sql-cloud-urls";
+import { maskSqlLiterals, resolveCloudUrls, statementHasExternalSource } from "./sql-cloud-urls";
 
 // Moved to sql-cloud-urls.ts (no DuckDB import, so node tests can load them);
 // re-exported so existing call sites keep one import path.
-export { maskSqlLiterals, resolveCloudUrls, rewriteCloudUrls } from "./sql-cloud-urls";
+export {
+  maskSqlLiterals,
+  resolveCloudUrls,
+  rewriteCloudUrls,
+  statementHasExternalSource,
+} from "./sql-cloud-urls";
 import {
   assignTableNames,
   isLayerDataError,
@@ -80,7 +85,7 @@ const BARE_SOURCE_PATTERN =
 // bare so GDAL handles them. Matching only reader-call arguments (rather than
 // any URL) means a URL inside an unrelated string literal is never rewritten.
 const REMOTE_READER_ARG_PATTERN =
-  /\b(read_parquet|parquet_scan|read_csv_auto|read_csv|read_json_auto|read_json|read_ndjson_auto|read_ndjson)\s*\(\s*'(https?:\/\/[^']+)'/gi;
+  /\b(read_parquet|parquet_scan|read_csv_auto|read_csv|read_json_auto|read_json|read_ndjson_auto|read_ndjson)\s*\(\s*'((?:https?|geolibre-s3):\/\/[^']+)'/gi;
 
 // Public sample dataset used both by the dialog's example queries and as the
 // pre-spatial HTTP warm-up read. A pre-spatial remote read_parquet is what
@@ -161,13 +166,22 @@ export function previewLayerColumns(
     // property already provides it under different casing (e.g. "GEOM").
     const seenLower = new Set<string>();
     const columns: string[] = [];
-    const features = layer.geojson?.features ?? [];
-    for (const feature of features.slice(0, COLUMN_SCAN_FEATURE_LIMIT)) {
-      const properties = feature.properties;
-      if (!properties) continue;
-      for (const key of Object.keys(properties)) {
-        // Skip GDAL's synthetic FID: it is dropped from registered layers, so
-        // offering it as a completion would only mislead.
+    const features = layer.geojson?.features;
+    if (features) {
+      for (const feature of features.slice(0, COLUMN_SCAN_FEATURE_LIMIT)) {
+        const properties = feature.properties;
+        if (!properties) continue;
+        for (const key of Object.keys(properties)) {
+          // Skip GDAL's synthetic FID: it is dropped from registered layers, so
+          // offering it as a completion would only mislead.
+          if (isAutoFidColumn(key) || seen.has(key)) continue;
+          seen.add(key);
+          seenLower.add(key.toLowerCase());
+          columns.push(key);
+        }
+      }
+    } else {
+      for (const key of getLayerFieldNames(layer, COLUMN_SCAN_FEATURE_LIMIT)) {
         if (isAutoFidColumn(key) || seen.has(key)) continue;
         seen.add(key);
         seenLower.add(key.toLowerCase());
@@ -218,15 +232,13 @@ export async function registerLayerTables(
   const registered: SqlWorkspaceTable[] = [];
 
   for (const { layer, tableName } of assignTableNames(layers)) {
-    // assignTableNames already filters out layers without geojson; this guard
-    // narrows the optional `layer.geojson` to FeatureCollection for the call
-    // below (TypeScript does not carry the filter's narrowing across functions).
-    if (!layer.geojson) continue;
+    const geojson = materializeLayerGeoJson(layer);
+    if (!geojson) continue;
     const fileName = `${filePrefix}__${tableName}.geojson`;
     // Drop GDAL's reserved OGC_FID and rename case-only duplicate property
     // names (DuckDB columns are case-insensitive), either of which would make
     // ST_Read fail with a duplicate-column binder error (issues #499, #3514).
-    await db.registerFileText(fileName, JSON.stringify(prepareGeoJsonForStRead(layer.geojson)));
+    await db.registerFileText(fileName, JSON.stringify(prepareGeoJsonForStRead(geojson)));
     // Track immediately after registration so a failure in the CREATE TABLE
     // below still leaves this file in the cleanup list.
     registeredFiles?.push(fileName);
@@ -447,6 +459,7 @@ async function registerRemoteSources(
   filePrefix: string,
   statement: string,
   registeredFiles: string[],
+  validateRemoteUrl?: (url: string) => void,
 ): Promise<{ statement: string; readerCalls: string[] }> {
   const matches = matchRemoteReaderCalls(statement);
 
@@ -455,6 +468,7 @@ async function registerRemoteSources(
   const readerByUrl = new Map<string, string>();
   for (const match of matches) {
     const url = match[2];
+    if (validateRemoteUrl) validateRemoteUrl(url);
     if (!readerByUrl.has(url)) readerByUrl.set(url, match[1].toLowerCase());
   }
   if (readerByUrl.size === 0) return { statement, readerCalls: [] };
@@ -545,7 +559,30 @@ export function rowsToFeatureCollection(
  * @returns Columns, rows, row count, geometry column name, and GeoJSON result.
  * @throws Whatever DuckDB throws for invalid SQL (surfaced to the caller).
  */
-export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise<SqlQueryResult> {
+export interface RunSqlQueryOptions {
+  /**
+   * When false (automatic reactive derivations and unattended scheduled SQL
+   * refreshes), skip cloud-URL resolution and bare file-path rewriting so
+   * queries cannot be rewritten into external file or network readers.
+   */
+  allowExternalAccess?: boolean;
+  /**
+   * Optional validator invoked on every remote URL referenced by the SQL
+   * statement (used by the AI assistant `run_sql` tool to enforce public-HTTP
+   * SSRF checks).
+   */
+  validateRemoteUrl?: (url: string) => void;
+}
+
+export async function runSqlQuery(
+  sql: string,
+  layers: GeoLibreLayer[],
+  signal?: AbortSignal,
+  options?: RunSqlQueryOptions,
+): Promise<SqlQueryResult> {
+  if (signal?.aborted) {
+    throw new DOMException("Query aborted", "AbortError");
+  }
   // Strip a trailing semicolon and any trailing comment (literal-aware) so the
   // statement can be wrapped in the geometry-detection subquery `... FROM
   // (<sql>) AS ...` without the terminator or a line comment breaking it.
@@ -555,30 +592,54 @@ export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise
       "Only a single SQL statement is supported. Remove any intermediate semicolons.",
     );
   }
-  // Translate cloud object-store URLs (s3://, gs://, az://) to their public
-  // HTTPS equivalents so they flow through the HTTP range reader pipeline.
-  const withCloudUrls = await resolveCloudUrls(cleaned);
-  // Wrap bare URLs/paths after FROM/JOIN in the matching reader so the
-  // convenient `SELECT * FROM https://…/x.parquet` form runs.
-  const rewritten = rewriteBareSources(withCloudUrls);
+  const allowExternalAccess = options?.allowExternalAccess ?? true;
+  let rewritten = cleaned;
+  let hasRemoteReader = false;
+  if (allowExternalAccess) {
+    // Translate cloud object-store URLs (s3://, gs://, az://) to their public
+    // HTTPS equivalents so they flow through the HTTP range reader pipeline.
+    const withCloudUrls = await resolveCloudUrls(cleaned);
+    if (signal?.aborted) {
+      throw new DOMException("Query aborted", "AbortError");
+    }
+    // Wrap bare URLs/paths after FROM/JOIN in the matching reader so the
+    // convenient `SELECT * FROM https://…/x.parquet` form runs.
+    rewritten = rewriteBareSources(withCloudUrls);
 
-  // Only a query that actually reads a remote source can hit the poisoned-
-  // instance path, so gate the recovery on a real remote reader call (not an
-  // http URL that merely appears in a string literal or WHERE clause).
-  const hasRemoteReader = statementHasRemoteReader(rewritten);
+    // Only a query that actually reads a remote source can hit the poisoned-
+    // instance path, so gate the recovery on a real remote reader call (not an
+    // http URL that merely appears in a string literal or WHERE clause).
+    hasRemoteReader = statementHasRemoteReader(rewritten);
+  } else if (statementHasExternalSource(rewritten)) {
+    throw new Error(
+      "External URL access is disabled for automatic SQL queries; run the query manually in the SQL Workspace to read remote sources.",
+    );
+  }
 
   // Run one attempt, ref-counting the instance so a poison recovery can defer
   // terminating it until no query is still using it.
   const attempt = async (db: AsyncDuckDB): Promise<SqlQueryResult> => {
+    if (signal?.aborted) {
+      throw new DOMException("Query aborted", "AbortError");
+    }
     acquireSqlDatabase(db);
     try {
-      return await runSqlStatementOnce(rewritten, layers, db);
+      return await runSqlStatementOnce(
+        rewritten,
+        layers,
+        db,
+        allowExternalAccess,
+        options?.validateRemoteUrl,
+      );
     } finally {
       await releaseSqlDatabase(db);
     }
   };
 
   const db = await getSqlDatabase();
+  if (signal?.aborted) {
+    throw new DOMException("Query aborted", "AbortError");
+  }
   try {
     return await attempt(db);
   } catch (error) {
@@ -634,6 +695,8 @@ async function runSqlStatementOnce(
   rewritten: string,
   layers: GeoLibreLayer[],
   db: AsyncDuckDB,
+  allowExternalAccess = true,
+  validateRemoteUrl?: (url: string) => void,
 ): Promise<SqlQueryResult> {
   const connection = await db.connect();
   // Per-run prefix so concurrent queries on the shared database do not register
@@ -644,25 +707,28 @@ async function runSqlStatementOnce(
   const registeredFiles: string[] = [];
 
   try {
-    // Register remote URLs as DuckDB file handles so they stream over HTTP
-    // range requests instead of the unreliable in-WASM httpfs path. Done before
-    // loading spatial so the handles can warm up the HTTP read path first.
-    const { statement, readerCalls } = await registerRemoteSources(
-      db,
-      filePrefix,
-      rewritten,
-      registeredFiles,
-    );
-    // Load spatial, warming up the HTTP read path first: duckdb-wasm breaks
-    // remote read_parquet if spatial is loaded before the first remote read. A
-    // single pre-spatial read_parquet initialises the path for all later remote
-    // reads. Warm up with the query's own remote readers (no extra request),
-    // and guarantee at least one read_parquet runs by falling back to a tiny
-    // default parquet when the query has none of its own.
-    const warmups = [...readerCalls];
-    // read_parquet and its alias parquet_scan both initialise the HTTP read
-    // path; only fall back to the default warmup when neither is present.
+    let statement = rewritten;
+    let readerCalls: string[] = [];
+    if (allowExternalAccess) {
+      // Register remote URLs as DuckDB file handles so they stream over HTTP
+      // range requests instead of the unreliable in-WASM httpfs path. Done before
+      // loading spatial so the handles can warm up the HTTP read path first.
+      const remote = await registerRemoteSources(
+        db,
+        filePrefix,
+        rewritten,
+        registeredFiles,
+        validateRemoteUrl,
+      );
+      statement = remote.statement;
+      readerCalls = remote.readerCalls;
+    }
+    // Load spatial, warming up the HTTP read path first when external access is
+    // permitted: duckdb-wasm breaks remote read_parquet if spatial is loaded
+    // before the first remote read.
+    const warmups = allowExternalAccess ? [...readerCalls] : [];
     if (
+      allowExternalAccess &&
       !warmups.some((call) => call.startsWith("read_parquet") || call.startsWith("parquet_scan"))
     ) {
       warmups.push(`read_parquet(${quoteSqlString(SAMPLE_DATASET_URL)})`);

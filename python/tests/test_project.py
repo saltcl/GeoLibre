@@ -7,6 +7,10 @@ the bundled web app, so they run in plain CI.
 from __future__ import annotations
 
 import json
+import sys
+import types
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -167,13 +171,99 @@ def test_planetary_computer_render_options():
         ("2024-06-01/2024-08-31", "2024-06-01T00:00:00Z/2024-08-31T23:59:59Z"),
         (("2024-06-01", "2024-08-31"), "2024-06-01T00:00:00Z/2024-08-31T23:59:59Z"),
         ("2024-06-01", "2024-06-01T00:00:00Z/2024-06-01T23:59:59Z"),
+        ("2024-02-29", "2024-02-29T00:00:00Z/2024-02-29T23:59:59Z"),
+        ("2024-06-01T10:00:00Z", "2024-06-01T10:00:00Z"),
+        ("2024-06-01T10:00:00.5+02:00", "2024-06-01T10:00:00.5+02:00"),
+        ("2024-01-01/..", "2024-01-01T00:00:00Z/.."),
         ("../2020-12-31", "../2020-12-31T23:59:59Z"),
+        ("2024-06-01t10:00:00z", "2024-06-01t10:00:00z"),
         ("2024-06-01T10:00:00Z/2024-06-02T10:00:00Z", "2024-06-01T10:00:00Z/2024-06-02T10:00:00Z"),
     ],
 )
 def test_planetary_computer_datetime_is_normalized(value, expected):
     layer = project.planetary_computer_layer("naip", datetime=value)
     assert layer["metadata"]["stacSearchParams"]["datetime"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-05-01/2024-01-01",
+        "2024-01-01T10:00:00Z/2024-01-01T09:00:00Z",
+        "2024-01-01T06:00:00Z/2024-01-01T10:00:00+05:00",
+        "2024-01-02t00:00:00z/2024-01-01T00:00:00Z",
+        "2024-01-01T00:00:00.0000009Z/2024-01-01T00:00:00.0000001Z",
+        "2024-01-01T23:59:59.5Z/2024-01-01",
+        "2024-01-01T23:59:59.9999999Z/2024-01-01",
+        "2024-01-02T00:00:00Z/2024-01-01",
+        "2024-01-02T00:00:00.0000001Z/2024-01-01",
+        "9999-12-31T23:59:59.5Z/9999-12-31",
+        ("2024-05-01", "2024-01-01"),
+    ],
+)
+def test_planetary_computer_rejects_reversed_datetime_ranges(value):
+    with pytest.raises(ValueError, match=r"datetime range start .+ is after its end .+"):
+        project.planetary_computer_layer("naip", datetime=value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "2024-01-01T10:00:00+05:00/2024-01-01T06:00:00Z",
+            "2024-01-01T10:00:00+05:00/2024-01-01T06:00:00Z",
+        ),
+        ("2024-01-01/2024-01-01", "2024-01-01T00:00:00Z/2024-01-01T23:59:59Z"),
+        ("9999-12-31/9999-12-31", "9999-12-31T00:00:00Z/9999-12-31T23:59:59Z"),
+        (
+            "2024-01-01T23:59:59Z/2024-01-01",
+            "2024-01-01T23:59:59Z/2024-01-01T23:59:59Z",
+        ),
+        (
+            "2024-01-02T01:00:00+02:00/2024-01-01",
+            "2024-01-02T01:00:00+02:00/2024-01-01T23:59:59Z",
+        ),
+        (
+            "2024-01-01T06:00:00Z/2024-01-01T07:00:00+01:00",
+            "2024-01-01T06:00:00Z/2024-01-01T07:00:00+01:00",
+        ),
+        (
+            "2024-01-01T00:00:00.0000001Z/2024-01-01T00:00:00.00000010Z",
+            "2024-01-01T00:00:00.0000001Z/2024-01-01T00:00:00.00000010Z",
+        ),
+        (
+            "2024-01-01T00:00:00.0000001Z/2024-01-01T00:00:00.0000009Z",
+            "2024-01-01T00:00:00.0000001Z/2024-01-01T00:00:00.0000009Z",
+        ),
+        ("../2024-01-01", "../2024-01-01T23:59:59Z"),
+        ("2024-01-01/..", "2024-01-01T00:00:00Z/.."),
+        (("2024-01-01", "2024-01-02"), "2024-01-01T00:00:00Z/2024-01-02T23:59:59Z"),
+    ],
+)
+def test_planetary_computer_accepts_ordered_datetime_ranges(value, expected):
+    layer = project.planetary_computer_layer("naip", datetime=value)
+    assert layer["metadata"]["stacSearchParams"]["datetime"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-02-31",
+        "2023-02-29",
+        "2024-13-01",
+        "not-a-dateTwhatever",
+        "2024-06-01T10:00",
+        "2024-06-01T10:00:00",
+        "2024-06-01T25:00:00Z",
+        "2024-06-01T10:00:00+05:99",
+        "2024-06-01T10:00:00+24:00",
+        "2024-01-01/2024-02-30",
+        ("2024-01-01", "2024-02-30"),
+    ],
+)
+def test_planetary_computer_rejects_invalid_datetime_bounds(value):
+    with pytest.raises(ValueError, match="datetime bound"):
+        project.planetary_computer_layer("naip", datetime=value)
 
 
 @pytest.mark.parametrize(
@@ -594,6 +684,11 @@ def test_video_layer_requires_four_corners():
         project.video_layer("Vid", ["https://e/a.mp4"], [[0, 0], [1, 1]])
 
 
+def test_video_layer_rejects_mapping_corners():
+    with pytest.raises(ValueError, match=r"four \[lng, lat\] corners"):
+        project.video_layer("Vid", ["https://e/a.mp4"], [{"lng": 0, "lat": 0}] * 4)
+
+
 def test_video_layer_rejects_non_https():
     with pytest.raises(ValueError, match="https://"):
         project.video_layer("Vid", ["http://e/a.mp4"], [[0, 0], [1, 0], [1, 1], [0, 1]])
@@ -602,6 +697,38 @@ def test_video_layer_rejects_non_https():
 def test_video_layer_rejects_non_string_url():
     with pytest.raises(ValueError, match="non-empty string"):
         project.video_layer("Vid", ["https://e/a.mp4", None], [[0, 0], [1, 0], [1, 1], [0, 1]])
+
+
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        [[-10, float("nan")], [10, 10], [10, 0], [-10, 0]],
+        [[-10, 91], [10, 91], [10, 80], [-10, 80]],
+        [[-400, 10], [-300, 10], [-300, 0], [-400, 0]],
+        [[137.5, 10], [262.5, 10], [262.5, 0], [137.5, 0]],
+    ],
+)
+def test_video_layer_rejects_corners_the_renderer_cannot_draw(coordinates):
+    with pytest.raises(ValueError, match="coordinates"):
+        project.video_layer("Vid", ["https://e/a.mp4"], coordinates)
+
+
+def test_video_layer_accepts_renderer_valid_antimeridian_corners():
+    corners = [[160, 10], [200, 10], [200, 0], [160, 0]]
+    layer = project.video_layer("Vid", ["https://e/a.mp4"], corners)
+    assert layer["source"]["coordinates"] == corners
+
+
+def test_video_layer_accepts_numpy_corners():
+    np = pytest.importorskip("numpy")
+    corners = np.array([[-10, 10], [10, 10], [10, 0], [-10, 0]], dtype=float)
+    layer = project.video_layer("Vid", ["https://e/a.mp4"], corners)
+    assert layer["metadata"]["bounds"] == [-10, 0, 10, 10]
+
+
+def test_video_layer_rejects_non_sequence_corners():
+    with pytest.raises(ValueError, match="coordinates"):
+        project.video_layer("Vid", ["https://e/a.mp4"], [1, 2, 3, 4])
 
 
 def test_load_featurecollection_passthrough():
@@ -661,6 +788,194 @@ def test_popup_field_builds_format_block():
 
 def test_popup_field_omits_the_default_kind_and_empty_format():
     assert project.popup_field("name") == {"field": "name"}
+
+
+def _popup_boolean_option(option, value):
+    if option == "field_hover":
+        return project.popup_field("name", hover=value), "hover"
+    if option == "thousands":
+        config = project.popup_field("population", thousands=value)
+        return config.get("format", {}), "thousands"
+    if option == "click":
+        return project.popup_config(click=value), "click"
+    if option == "config_hover":
+        return project.popup_config(hover=value), "hover"
+    return project.popup_config(show_feature_id=value), "showFeatureId"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (False, False),
+        (True, True),
+        (0, False),
+        (1, True),
+        (2, True),
+        (0.0, False),
+        (Decimal("0"), False),
+        (Decimal("1.5"), True),
+        (Fraction(0), False),
+        (Fraction(1, 2), True),
+        pytest.param(10**400, True, id="large-int"),
+        pytest.param(Fraction(10**400), True, id="large-fraction"),
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+        (" TrUe ", True),
+        (" FaLsE ", False),
+        (None, None),
+    ],
+)
+@pytest.mark.parametrize(
+    "option", ["field_hover", "thousands", "click", "config_hover", "show_feature_id"]
+)
+def test_popup_boolean_options_parse_supported_values(option, value, expected):
+    config, key = _popup_boolean_option(option, value)
+    if expected is None:
+        assert key not in config
+    else:
+        assert config[key] is expected
+
+
+def test_popup_boolean_options_parse_numpy_scalars():
+    np = pytest.importorskip("numpy")
+
+    assert project.popup_config(click=np.True_, hover=np.False_) == {
+        "click": True,
+        "hover": False,
+    }
+    assert project.popup_config(click=np.int32(0), hover=np.int32(1)) == {
+        "click": False,
+        "hover": True,
+    }
+    config = project.popup_config(hover=np.longdouble(1.5))
+    assert config == {"hover": True}
+    assert config["hover"] is True
+    assert project.popup_config(
+        click=np.longdouble(0),
+        hover=np.finfo(np.longdouble).max,
+        show_feature_id=np.str_("false"),
+    ) == {"click": False, "hover": True, "showFeatureId": False}
+    assert project.popup_config(click=np.str_("yes")) == {"click": True}
+
+
+def test_popup_boolean_handles_partially_initialized_numpy_module(monkeypatch):
+    monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace())
+
+    assert project.popup_config(click=False, hover=1, show_feature_id="yes") == {
+        "click": False,
+        "hover": True,
+        "showFeatureId": True,
+    }
+    with pytest.raises(ValueError, match="click must be true or false"):
+        project.popup_config(click="maybe")
+
+
+def test_popup_boolean_options_reject_numpy_arrays():
+    np = pytest.importorskip("numpy")
+
+    for value in (np.array(1), np.array([1]), np.array([0, 1])):
+        with pytest.raises(ValueError) as exc_info:
+            project.popup_config(click=value)
+        assert str(exc_info.value) == f"click must be true or false, got {value!r}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [pytest.param("datetime", id="datetime64"), pytest.param("timedelta", id="timedelta64")],
+)
+def test_popup_boolean_options_reject_numpy_temporal_scalars(value):
+    np = pytest.importorskip("numpy")
+    scalar = np.datetime64("2024-01-01", "ns") if value == "datetime" else np.timedelta64(1, "ns")
+
+    with pytest.raises(ValueError) as exc_info:
+        project.popup_config(click=scalar)
+    assert str(exc_info.value) == f"click must be true or false, got {scalar!r}"
+
+
+@pytest.mark.parametrize("error_type", [TypeError, ValueError])
+def test_popup_boolean_rejects_numpy_scalar_when_item_fails(error_type):
+    np = pytest.importorskip("numpy")
+
+    class BrokenNumpyScalar(np.float64):
+        def item(self):
+            raise error_type
+
+    value = BrokenNumpyScalar()
+    with pytest.raises(ValueError) as exc_info:
+        project._popup_boolean("click", value)
+    assert str(exc_info.value) == f"click must be true or false, got {value!r}"
+
+
+def test_popup_boolean_options_reject_numpy_nan():
+    np = pytest.importorskip("numpy")
+
+    for value in (np.float64("nan"), np.longdouble("nan"), np.longdouble("inf")):
+        with pytest.raises(ValueError, match="click must be true or false"):
+            project.popup_config(click=value)
+
+
+def test_popup_boolean_options_reject_empty_string_instead_of_matching_cli():
+    with pytest.raises(ValueError) as exc_info:
+        project.popup_config(click="")
+    assert str(exc_info.value) == "click must be true or false, got ''"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        float("inf"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        b"true",
+        "maybe",
+        [],
+        {},
+    ],
+)
+@pytest.mark.parametrize(
+    ("option", "name"),
+    [
+        ("field_hover", "hover"),
+        ("thousands", "thousands"),
+        ("click", "click"),
+        ("config_hover", "hover"),
+        ("show_feature_id", "show_feature_id"),
+    ],
+)
+def test_popup_boolean_options_reject_unsupported_values(option, name, value):
+    with pytest.raises(ValueError) as exc_info:
+        _popup_boolean_option(option, value)
+    assert str(exc_info.value) == f"{name} must be true or false, got {value!r}"
+
+
+def test_normalize_popup_parses_boolean_values_in_mappings():
+    config = project.normalize_popup(
+        {
+            "click": " yes ",
+            "hover": 2,
+            "showFeatureId": " OfF ",
+            "fields": [
+                {
+                    "field": "population",
+                    "hover": " 1 ",
+                    "format": {"thousands": 0.0},
+                }
+            ],
+        }
+    )
+    assert config == {
+        "click": True,
+        "hover": True,
+        "showFeatureId": False,
+        "fields": [{"field": "population", "hover": True, "format": {"thousands": False}}],
+    }
 
 
 def test_popup_field_rejects_an_unknown_kind():
@@ -1193,7 +1508,7 @@ def test_decode_point_label_node_rejects_an_overlong_varint():
 def test_point_cloud_annotations_cap_the_decoded_entry_count(monkeypatch):
     from geolibre import project as p
 
-    monkeypatch.setattr(p, "MAX_POINT_LABEL_EDITS", 3)
+    monkeypatch.setattr(p.scene, "MAX_POINT_LABEL_EDITS", 3)
     node = _encode_node({0: 6, 1: 6})
     project = {
         "plugins": {
@@ -1420,7 +1735,7 @@ def test_point_cloud_annotations_charge_the_inflated_size(monkeypatch):
     from geolibre import project as p
 
     # Long varints: these two edits inflate to 11 bytes, not 2 per edit.
-    monkeypatch.setattr(p, "MAX_POINT_LABEL_BYTES", 12)
+    monkeypatch.setattr(p.scene, "MAX_POINT_LABEL_BYTES", 12)
     far = _encode_node({2**28: 6, 2**29: 6})
     near = _encode_node({0: 6})
     project = {
@@ -1440,15 +1755,15 @@ def test_point_cloud_annotations_charge_the_inflated_size(monkeypatch):
 def test_point_cloud_annotations_charge_rejected_nodes_to_the_budget(monkeypatch):
     from geolibre import project as p
 
-    monkeypatch.setattr(p, "MAX_POINT_LABEL_BYTES", 10)
-    monkeypatch.setattr(p, "MAX_POINT_LABEL_NODE_BYTES", 6)
+    monkeypatch.setattr(p.scene, "MAX_POINT_LABEL_BYTES", 10)
+    monkeypatch.setattr(p.scene, "MAX_POINT_LABEL_NODE_BYTES", 6)
     calls = []
 
     def reject(text, limit, wide=False):
         calls.append(limit)
         raise ValueError("too large")
 
-    monkeypatch.setattr(p, "_decode_point_label_node_sized", reject)
+    monkeypatch.setattr(p.scene, "_decode_point_label_node_sized", reject)
     nodes = {str(i): "x" for i in range(50)}
     project = {
         "plugins": {
@@ -1503,6 +1818,13 @@ def test_redact_credentials_covers_map_prefs_and_no_export_layers():
     assert "embeddedGeoJSON" not in layer["metadata"]
     assert "token" not in layer["source"]["url"]
 
+    tianditu = project.redact_credentials(
+        {
+            "basemapStyleUrl": "https://t0.tianditu.gov.cn/DataServer?T=vec_w&tk=tdt-secret",
+        }
+    )
+    assert tianditu["basemapStyleUrl"] == "https://t0.tianditu.gov.cn/DataServer?T=vec_w"
+
 
 def test_assert_public_url_rejects_bad_schemes_and_special_ips(monkeypatch):
     with pytest.raises(ValueError, match="non-HTTP"):
@@ -1510,7 +1832,7 @@ def test_assert_public_url_rejects_bad_schemes_and_special_ips(monkeypatch):
 
     for addr in ("64:ff9b::169.254.169.254", "224.0.0.1", "::ffff:169.254.169.254"):
         monkeypatch.setattr(
-            project.socket,
+            project.fetch.socket,
             "getaddrinfo",
             lambda _host, _port, _addr=addr: [(0, 0, 0, "", (_addr, 0))],
         )

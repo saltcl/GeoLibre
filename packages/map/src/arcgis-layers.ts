@@ -10,6 +10,8 @@ import {
   extrusionHeightValue,
   generatorCircleRadiusValue,
   isAdoptedVectorAwaitingFeatures,
+  isUniformOriginWmtsTms,
+  isWmtsLayerConfig,
   geojsonHasZCoordinates,
   heatmapRampColors,
   labelFieldTextField,
@@ -21,6 +23,7 @@ import {
   type GeoLibreLayer,
   type LabelAnchor,
   type LayerStyle,
+  type WmtsLayerConfig,
 } from "@geolibre/core";
 import { createExpression, featureFilter } from "@maplibre/maplibre-gl-style-spec";
 import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
@@ -233,6 +236,7 @@ export type ArcgisBlendMode = "normal" | "multiply" | "screen" | "lighten" | "pl
 const ARCGIS_RASTER_PLAN_KINDS: ReadonlySet<ArcgisLayerPlan["kind"]> = new Set([
   "web-tile",
   "template-tile",
+  "wmts-matrix",
   "wms",
   "tile-service",
   "map-image",
@@ -309,6 +313,11 @@ export type ArcgisLayerPlan = ArcgisPlanBase &
         copyright?: string;
       }
     | ({ kind: "template-tile"; copyright?: string } & ArcgisTileTemplateSource)
+    | {
+        kind: "wmts-matrix";
+        wmts: WmtsLayerConfig;
+        copyright?: string;
+      }
     | {
         kind: "wms";
         url: string;
@@ -690,6 +699,13 @@ export function filterToSql(filter: unknown): string | null {
       }
       const field = sqlField(left);
       if (!field) return null;
+      // The numeric quick filter's blank guard (`quick-filters.ts`):
+      // `to-string` turns null into "", which SQL does not, and `<> ''` on a
+      // numeric column is a type error (PostgreSQL) or reads '' as 0 (SQL
+      // Server). A numeric column cannot hold '', so IS NOT NULL is the guard.
+      if (op === "!=" && right === "" && Array.isArray(left) && left[0] === "to-string") {
+        return `${field} IS NOT NULL`;
+      }
       if (right === null) {
         if (op === "==") return `${field} IS NULL`;
         if (op === "!=") return `${field} IS NOT NULL`;
@@ -2304,6 +2320,20 @@ export function compileArcgisLayer(
   const proxied = proxyWmsTiles(layer.type, tiles);
   if (layer.type === "wms" && tiles.length && isWmsGetMap(tiles[0]) && proxied[0] === tiles[0])
     return { ...base, kind: "wms", ...wmsLayerFromTemplate(proxied[0]) };
+  if (
+    layer.type === "wmts" &&
+    isWmtsLayerConfig(layer.source.wmts) &&
+    isUniformOriginWmtsTms({
+      identifier: layer.source.wmts.tileMatrixSetId,
+      supportedCrs: layer.source.wmts.crs,
+      epsgCode: layer.source.wmts.epsgCode,
+      tileMatrices: layer.source.wmts.tileMatrices,
+    })
+  ) {
+    const copyright =
+      typeof layer.source.attribution === "string" ? { copyright: layer.source.attribution } : {};
+    return { ...base, kind: "wmts-matrix", wmts: layer.source.wmts, ...copyright };
+  }
   if (classifyLayer(layer) === "raster-tiles" && (tiles.length || url)) {
     const addressed = resolveLayerTileAddress(layer, proxied.length ? proxied : [url!]);
     const templates = addressed.tiles;

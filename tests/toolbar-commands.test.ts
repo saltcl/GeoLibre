@@ -28,6 +28,7 @@ function context(overrides: Partial<ToolbarCommandContext> = {}): ToolbarCommand
     collaboration: { enabled: true },
     capabilities: { nativeMapInstance: true },
     primaryRenderer: "maplibre",
+    uiProfileLocked: false,
     plugins: [
       { id: "demo", name: "Demo" },
       { id: "menu-managed", name: "Menu managed" },
@@ -59,6 +60,7 @@ const ids = (overrides?: Partial<ToolbarCommandContext>) =>
 // Vision Preview commands.
 const FULL_REGISTRY_IDS = [
   "project.new",
+  "project.new-window",
   "project.examples",
   "project.open-file",
   "project.open-url",
@@ -66,9 +68,11 @@ const FULL_REGISTRY_IDS = [
   "project.save-as",
   "project.save-layer-edits",
   "project.export-geojson-zip",
+  "project.export-feature-images",
   "project.share",
   "project.collaborate",
   "project.print-layout",
+  "project.offline-data-package",
   "add.vector",
   "add.raster",
   "add.osm-pbf",
@@ -79,6 +83,7 @@ const FULL_REGISTRY_IDS = [
   "add.geopdf",
   "add.landxml",
   "add.indoorgml",
+  "add.cityjson",
   "add.mbtiles",
   "add.xyz",
   "add.wms",
@@ -90,6 +95,8 @@ const FULL_REGISTRY_IDS = [
   "add.postgres",
   "add.mssql",
   "add.iceberg",
+  "add.warehouse",
+  "add.streaming",
   "add.stac",
   "add.geoparquet",
   "add.flatgeobuf",
@@ -110,6 +117,7 @@ const FULL_REGISTRY_IDS = [
   "proc.modelBuilder",
   "proc.obiaWorkbench",
   "proc.batchTools",
+  "proc.ogcProcesses",
   "proc.segmentation",
   "proc.objectDetection",
   "proc.segmentEverything",
@@ -179,6 +187,8 @@ const FULL_REGISTRY_IDS = [
   "proc.raster.speckle-filter",
   "proc.raster.sar-rgb",
   "proc.raster.flood-map",
+  "proc.raster.cut-fill",
+  "proc.raster.building-shadows",
   "proc.georeferencer",
   "proc.planetary-computer",
   "proc.earth-engine",
@@ -221,6 +231,7 @@ const FULL_REGISTRY_IDS = [
   "view.color-vision.tritanopia",
   "view.color-vision.achromatopsia",
   "view.color-vision.off",
+  "view.offscreen-feature-arrows",
   "help.shortcuts",
   "help.website",
   "help.github",
@@ -232,6 +243,12 @@ const FULL_REGISTRY_IDS = [
   "settings.manage-plugins",
   "settings.style-manager",
   "settings.simplify-interface",
+  "workspace.mode.explorer",
+  "workspace.mode.analyst",
+  "workspace.mode.cartographer",
+  "workspace.mode.3d-remote-sensing",
+  "workspace.mode.field",
+  "workspace.mode.developer",
 ];
 
 describe("buildToolbarCommands", () => {
@@ -310,12 +327,13 @@ describe("buildToolbarCommands", () => {
     ]);
   });
 
-  it("opens the Georeferencer, Field Collection, GPS Tracking, and Settings → Interface", () => {
+  it("opens the Georeferencer, OGC Processes, Field Collection, GPS Tracking, and Settings → Interface", () => {
     const calls: string[] = [];
     const record = (name: string) => (open?: unknown) => calls.push(`${name}:${String(open)}`);
     const commands = buildToolbarCommands(
       context({
         setGeoreferencerOpen: record("georeferencer"),
+        setOgcProcessesOpen: record("ogcProcesses"),
         setFieldCollectionOpen: record("fieldCollection"),
         setGpsTrackingOpen: record("gpsTracking"),
         onSimplifyInterface: () => calls.push("simplifyInterface"),
@@ -323,6 +341,7 @@ describe("buildToolbarCommands", () => {
     );
     for (const id of [
       "proc.georeferencer",
+      "proc.ogcProcesses",
       "control.field-collection",
       "control.gps-tracking",
       "settings.simplify-interface",
@@ -331,6 +350,7 @@ describe("buildToolbarCommands", () => {
     }
     assert.deepEqual(calls, [
       "georeferencer:true",
+      "ogcProcesses:true",
       "fieldCollection:true",
       "gpsTracking:true",
       "simplifyInterface",

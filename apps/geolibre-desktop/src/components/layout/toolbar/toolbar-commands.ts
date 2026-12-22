@@ -1,8 +1,9 @@
-import type { AppState } from "@geolibre/core";
+import { useAppStore, type AppState } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import type { TFunction } from "i18next";
 import {
+  AppWindow,
   Archive,
   ArrowLeft,
   ArrowRight,
@@ -11,6 +12,7 @@ import {
   Compass,
   Crosshair,
   Database,
+  ExternalLink,
   Eye,
   EyeOff,
   FilePen,
@@ -19,6 +21,7 @@ import {
   FolderOpen,
   Globe,
   Grid2x2,
+  Images,
   Info,
   Keyboard,
   Layers,
@@ -29,6 +32,7 @@ import {
   MessageSquare,
   Moon,
   Mountain,
+  Package,
   Palette,
   Printer,
   RefreshCw,
@@ -51,9 +55,17 @@ import type { ProjectFileActions } from "../../../hooks/useProjectFileActions";
 import type { ThemeMode } from "../../../hooks/useThemeMode";
 import type { ToolbarPanels } from "../../../hooks/useToolbarPanels";
 import type { ViewportHistory } from "../../../hooks/useViewportHistory";
+import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
+import { WORKSPACE_MODES, applyWorkspaceMode } from "../../../lib/workspace-modes";
 import { IS_MAS_BUILD } from "../../../lib/build-flags";
 import type { Command } from "../../../lib/commands";
 import { resolveProjectStorage } from "../../../lib/project-storage";
+import {
+  canOpenLocalProjectInNewWindow,
+  canOpenNewProjectWindow,
+  openNewProjectWindow,
+  openProjectInNewWindow,
+} from "../../../lib/project-window";
 import { CVD_MODE_LABEL_KEYS, useCvdPreviewStore } from "../../../lib/cvd-preview-store";
 import { CVD_MODES } from "../../../lib/cvd-simulation";
 import { useCogoTool } from "../../../lib/cogo-store";
@@ -100,6 +112,8 @@ export interface ToolbarCommandContext {
   collaboration: { enabled: boolean };
   capabilities: { nativeMapInstance: boolean };
   primaryRenderer: AppState["primaryRenderer"];
+  /** Whether the active UI profile is locked by an admin policy. */
+  uiProfileLocked?: boolean;
   plugins: ReadonlyArray<PluginRef>;
   /**
    * Plugins that get no "Toggle" command because the Controls and Add Data
@@ -136,6 +150,7 @@ export interface ToolbarCommandContext {
   toggleMapControl: (control: ToolbarMapControl) => void;
   onAddComment: () => void;
   onOpenDiagnostics: () => void;
+  onOpenOfflineDataPackage?: () => void;
   onToggleThemeMode: () => void;
   setNewProjectDialogOpen: SetOpen;
   /** Open New Project with its Examples (starter projects) section expanded. */
@@ -162,6 +177,7 @@ export interface ToolbarCommandContext {
   setGeocodeOpen: AppState["setGeocodeOpen"];
   setModelBuilderOpen: AppState["setModelBuilderOpen"];
   setBatchToolsOpen: AppState["setBatchToolsOpen"];
+  setOgcProcessesOpen: AppState["setOgcProcessesOpen"];
   setSegmentationOpen: AppState["setSegmentationOpen"];
   setObjectDetectionOpen: AppState["setObjectDetectionOpen"];
   setSegmentEverythingOpen: AppState["setSegmentEverythingOpen"];
@@ -169,6 +185,7 @@ export interface ToolbarCommandContext {
   setVectorToolOpen: AppState["setVectorToolOpen"];
   setRasterToolOpen: AppState["setRasterToolOpen"];
   setStyleManagerOpen: AppState["setStyleManagerOpen"];
+  setPerFeatureExportOpen: AppState["setPerFeatureExportOpen"];
 }
 
 /**
@@ -234,6 +251,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setGeocodeOpen,
     setModelBuilderOpen,
     setBatchToolsOpen,
+    setOgcProcessesOpen,
     setSegmentationOpen,
     setObjectDetectionOpen,
     setSegmentEverythingOpen,
@@ -241,6 +259,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setVectorToolOpen,
     setRasterToolOpen,
     setStyleManagerOpen,
+    setPerFeatureExportOpen,
   } = context;
 
   // The command registry: the single source of truth shared by the command
@@ -259,6 +278,21 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       shortcut: { key: "n", mod: true, shift: false },
       run: () => setNewProjectDialogOpen(true),
     },
+    ...(canOpenNewProjectWindow()
+      ? [
+          {
+            id: "project.new-window",
+            title: t("toolbar.command.projectNewWindow"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "window tab multiple side by side compare workspace",
+            icon: AppWindow,
+            ...(canOpenLocalProjectInNewWindow()
+              ? { shortcut: { key: "n", mod: true, shift: true } }
+              : {}),
+            run: () => void openNewProjectWindow(),
+          },
+        ]
+      : []),
     // The starter projects sit in a collapsed section of the New Project
     // dialog; this opens it already expanded (#2884).
     {
@@ -284,6 +318,18 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
         }
       },
     },
+    ...(canOpenLocalProjectInNewWindow()
+      ? [
+          {
+            id: "project.open-file-new-window",
+            title: t("toolbar.command.projectOpenFileInNewWindow"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "load window multiple side by side compare",
+            icon: ExternalLink,
+            run: () => void openProjectInNewWindow(),
+          },
+        ]
+      : []),
     {
       id: "project.open-url",
       title: t("toolbar.command.projectOpenUrl"),
@@ -324,6 +370,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: Archive,
       run: () => void projectFiles.handleExportGeojsonZip(),
     },
+    {
+      id: "project.export-feature-images",
+      title: t("toolbar.command.projectExportFeatureImages"),
+      group: t("toolbar.commandGroup.project"),
+      keywords: "export feature images chips crops mask bbox ml training dataset zip",
+      icon: Images,
+      run: () => setPerFeatureExportOpen(true),
+    },
     // Only when the deployment has a usable share host; a command that always
     // failed would be worse than an absent one.
     ...(shareAvailable
@@ -360,6 +414,18 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: Printer,
       run: () => setPrintLayoutOpen(true),
     },
+    ...(context.onOpenOfflineDataPackage
+      ? [
+          {
+            id: "project.offline-data-package",
+            title: t("toolbar.command.projectOfflineDataPackage"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "offline package data layers download cache",
+            icon: Package,
+            run: () => context.onOpenOfflineDataPackage?.(),
+          },
+        ]
+      : []),
     // Add Data
     {
       id: "add.vector",
@@ -540,6 +606,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "batch bulk many layers repeat vector tool",
       icon: Layers,
       run: () => setBatchToolsOpen(true),
+    },
+    {
+      id: "proc.ogcProcesses",
+      title: t("toolbar.command.ogcProcesses"),
+      group: t("toolbar.commandGroup.processing"),
+      keywords: "ogc api processes remote execution jobs",
+      icon: Wrench,
+      run: () => setOgcProcessesOpen(true),
     },
     // The Mac App Store build omits AI Segmentation: it is sidecar-only (the
     // App Sandbox forbids the sidecar) and has no client-side fallback.
@@ -878,6 +952,23 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: EyeOff,
       run: () => useCvdPreviewStore.getState().setMode(null),
     },
+    {
+      id: "view.offscreen-feature-arrows",
+      title: t("toolbar.command.toggleOffscreenFeatureArrows"),
+      group: t("toolbar.commandGroup.view"),
+      keywords: "offscreen off-screen arrows indicators selection edge features jump",
+      icon: Compass,
+      run: () => {
+        const { preferences, setPreferences } = useAppStore.getState();
+        setPreferences({
+          ...preferences,
+          map: {
+            ...preferences.map,
+            offscreenFeatureArrows: !preferences.map.offscreenFeatureArrows,
+          },
+        });
+      },
+    },
     // Help
     {
       id: "help.shortcuts",
@@ -993,6 +1084,25 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: SlidersHorizontal,
       run: onSimplifyInterface,
     },
+    ...((
+      typeof context.uiProfileLocked === "boolean"
+        ? context.uiProfileLocked
+        : useDesktopSettingsStore.getState().desktopSettings.uiProfile.locked
+    )
+      ? []
+      : WORKSPACE_MODES.map((mode) => ({
+          id: `workspace.mode.${mode.id}`,
+          title: t("workspaceModes.switchCommand", { mode: t(mode.labelKey) }),
+          group: t("workspaceModes.commandGroup"),
+          keywords: `workspace mode persona preset ${mode.id} ${t(mode.labelKey).toLowerCase()}`,
+          icon: Layers,
+          run: () => {
+            applyWorkspaceMode(
+              mode.id,
+              plugins.map((plugin) => plugin.id),
+            );
+          },
+        }))),
   ];
   return commands;
 }

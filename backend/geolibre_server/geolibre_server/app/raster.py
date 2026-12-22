@@ -14,7 +14,6 @@ desktop app disables the Run button.
 from __future__ import annotations
 
 import logging
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -28,16 +27,16 @@ from pydantic import BaseModel
 from geolibre_server.workers import load_worker_source
 
 from .conversion import (
-    _is_within_roots,
     _runtime_python,
     _start_job,
-    _validate_paths,
+)
+from .fs_sandbox import (
+    validate_extra_input,
+    validate_paths,
 )
 from .runtime import (
-    RUNTIME_DISCOVERY_TIMEOUT_SECS,
     RuntimeBootstrapError,
-    _clean_env,
-    _subprocess_startup_kwargs,
+    check_python_import,
 )
 
 router = APIRouter(prefix="/raster", tags=["raster"])
@@ -123,57 +122,16 @@ _EXTRA_INPUTS: dict[str, list[tuple[str, str, set[str], bool]]] = {
 
 def _validate_extra_input(path: str, label: str, allowed_extensions: set[str] | None = None) -> str:
     """Validate a secondary input file path (e.g. a clip mask)."""
-    if not path.strip():
-        raise HTTPException(status_code=400, detail=f"{label} is required")
-    source = Path(path).expanduser()
-    resolved = source.resolve()
-    # Confine to allowed roots BEFORE probing existence so callers cannot use
-    # 400 vs 403 as a filesystem existence oracle, and check extensions on the
-    # resolved path so symlinks cannot bypass the format filter.
-    if not _is_within_roots(resolved):
-        raise HTTPException(
-            status_code=403,
-            detail="Path is outside the allowed conversion directories",
-        )
-    if not resolved.is_file():
-        raise HTTPException(status_code=400, detail=f"{label} not found: {path}")
-    if allowed_extensions and resolved.suffix.lower() not in allowed_extensions:
-        # Catch a wrong file type here with a clear 400 rather than letting
-        # json.load fail inside the job with an opaque error.
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"{label} must be one of {sorted(allowed_extensions)}, got '{resolved.suffix}'"
-            ),
-        )
-    return str(resolved)
+    return validate_extra_input(path, label, allowed_extensions=allowed_extensions)
 
 
 def _check_raster_import(python_executable: str) -> None:
     """Raise if the runtime cannot import the raster processing stack."""
-    try:
-        completed = subprocess.run(
-            [python_executable, "-c", "import rasterio, numpy, contourpy"],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_clean_env(),
-            timeout=RUNTIME_DISCOVERY_TIMEOUT_SECS,
-            **_subprocess_startup_kwargs(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeBootstrapError(
-            f"{python_executable}: import timed out after {RUNTIME_DISCOVERY_TIMEOUT_SECS} seconds"
-        ) from exc
-    if completed.returncode != 0:
-        detail = (
-            completed.stderr.strip()
-            or completed.stdout.strip()
-            or "rasterio / contourpy import failed"
-        )
-        raise RuntimeBootstrapError(f"{python_executable}: {detail}")
+    check_python_import(
+        python_executable,
+        "import rasterio, numpy, contourpy",
+        fallback_error="rasterio / contourpy import failed",
+    )
 
 
 @router.get("/status")
@@ -211,7 +169,7 @@ def raster_run(request: RasterToolRequest):
     if script is None:
         raise HTTPException(status_code=400, detail=f"Unknown raster tool: {request.tool_id}")
 
-    input_path, output_path = _validate_paths(request.input_path, request.output_path)
+    input_path, output_path = validate_paths(request.input_path, request.output_path)
     params: dict[str, Any] = {
         **request.parameters,
         "input_path": input_path,

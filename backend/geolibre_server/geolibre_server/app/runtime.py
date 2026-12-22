@@ -8,11 +8,13 @@ neither router has to import private symbols from the other.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import logging
 import os
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -21,7 +23,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
@@ -85,6 +87,17 @@ UV_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 # their own lock, but both call _install_managed_uv; this shared lock prevents
 # two concurrent cold-start bootstraps from racing on the same uv binary.
 _UV_INSTALL_LOCK = threading.Lock()
+
+# Thread-safe TTL cache for subprocess runtime import probes and in-process
+# optional dependency probes so repeated /status polls do not repeatedly spawn
+# Python subprocesses or re-attempt failed imports.
+_IMPORT_PROBE_CACHE_LOCK = threading.Lock()
+_IMPORT_PROBE_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+_IMPORT_PROBE_GLOBAL_GEN = 0
+_IMPORT_PROBE_KEY_GENS: dict[str, int] = {}
+_IMPORT_PROBE_TTL_SECS = 60.0
+_MODULE_IMPORT_CACHE_LOCK = threading.Lock()
+_MODULE_IMPORT_CACHE: dict[str, tuple[float, str | None]] = {}
 
 
 class RuntimeBootstrapError(RuntimeError):
@@ -381,3 +394,279 @@ def _uv_executable() -> str:
     if uv:
         return uv
     return _install_managed_uv()
+
+
+def _normalize_python_probe_key(python_executable: str) -> str:
+    # Preserve symlinks: virtualenv bin/python binaries are typically symlinks
+    # to the base interpreter, so Path.resolve() would collapse distinct venvs
+    # onto the same cache key.
+    return os.path.abspath(os.path.expanduser(python_executable))
+
+
+def probe_python_import(
+    python_executable: str,
+    code: str,
+    *,
+    fallback_error: str,
+    timeout: float = RUNTIME_DISCOVERY_TIMEOUT_SECS,
+    use_cache: bool = True,
+) -> str | None:
+    """Probe whether *python_executable* can execute *code* cleanly.
+
+    Returns ``None`` on exit code 0 or an error string on failure/timeout.
+    Results are cached per ``(resolved_python, code)`` for
+    :data:`_IMPORT_PROBE_TTL_SECS` seconds when *use_cache* is True.
+    """
+    normalized_python = _normalize_python_probe_key(python_executable)
+    cache_key = (normalized_python, code)
+    probe_gen: tuple[int, int] | None = None
+    if use_cache:
+        with _IMPORT_PROBE_CACHE_LOCK:
+            now = monotonic()
+            cached = _IMPORT_PROBE_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _IMPORT_PROBE_TTL_SECS:
+                return cached[1]
+            probe_gen = (
+                _IMPORT_PROBE_GLOBAL_GEN,
+                _IMPORT_PROBE_KEY_GENS.get(normalized_python, 0),
+            )
+    error: str | None = None
+    try:
+        completed = subprocess.run(
+            [python_executable, "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_env(),
+            timeout=timeout,
+            **_subprocess_startup_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        error = f"{python_executable}: import timed out after {timeout} seconds"
+    except OSError as exc:
+        error = f"{python_executable}: {exc}"
+    else:
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip() or fallback_error
+            error = f"{python_executable}: {detail}"
+    if use_cache and probe_gen is not None:
+        with _IMPORT_PROBE_CACHE_LOCK:
+            current_gen = (
+                _IMPORT_PROBE_GLOBAL_GEN,
+                _IMPORT_PROBE_KEY_GENS.get(normalized_python, 0),
+            )
+            if current_gen == probe_gen:
+                _IMPORT_PROBE_CACHE[cache_key] = (monotonic(), error)
+    return error
+
+
+def check_python_import(
+    python_executable: str,
+    code: str,
+    *,
+    fallback_error: str,
+    timeout: float = RUNTIME_DISCOVERY_TIMEOUT_SECS,
+    use_cache: bool = True,
+) -> None:
+    """Raise :class:`RuntimeBootstrapError` if *python_executable* fails *code*."""
+    error = probe_python_import(
+        python_executable,
+        code,
+        fallback_error=fallback_error,
+        timeout=timeout,
+        use_cache=use_cache,
+    )
+    if error is not None:
+        raise RuntimeBootstrapError(error)
+
+
+def invalidate_import_probe_cache(python_executable: str | None = None) -> None:
+    """Clear cached subprocess import probes (all or for one interpreter)."""
+    global _IMPORT_PROBE_GLOBAL_GEN
+    with _IMPORT_PROBE_CACHE_LOCK:
+        if python_executable is None:
+            _IMPORT_PROBE_GLOBAL_GEN += 1
+            _IMPORT_PROBE_KEY_GENS.clear()
+            _IMPORT_PROBE_CACHE.clear()
+            return
+        normalized = _normalize_python_probe_key(python_executable)
+        if len(_IMPORT_PROBE_KEY_GENS) >= 1024 and normalized not in _IMPORT_PROBE_KEY_GENS:
+            _IMPORT_PROBE_GLOBAL_GEN += 1
+            _IMPORT_PROBE_KEY_GENS.clear()
+        else:
+            _IMPORT_PROBE_KEY_GENS[normalized] = _IMPORT_PROBE_KEY_GENS.get(normalized, 0) + 1
+        for key in [k for k in _IMPORT_PROBE_CACHE if k[0] == normalized]:
+            _IMPORT_PROBE_CACHE.pop(key, None)
+
+
+def module_import_error(module_name: str, *, use_cache: bool = True) -> str | None:
+    """Return the import error for *module_name*, or ``None`` if importable.
+
+    Honors ``sys.modules[module_name] = None`` test injections without poisoning
+    the cache, and caches negative import results for :data:`_IMPORT_PROBE_TTL_SECS`
+    seconds across repeated status probes.
+    """
+    if module_name in sys.modules:
+        if sys.modules[module_name] is None:
+            return f"import of {module_name} halted; None in sys.modules"
+        return None
+    now = monotonic()
+    if use_cache:
+        with _MODULE_IMPORT_CACHE_LOCK:
+            cached = _MODULE_IMPORT_CACHE.get(module_name)
+            if cached is not None and (now - cached[0]) < _IMPORT_PROBE_TTL_SECS:
+                return cached[1]
+    try:
+        importlib.import_module(module_name)
+        err: str | None = None
+    except Exception as exc:  # noqa: BLE001
+        err = str(exc)
+    if use_cache:
+        with _MODULE_IMPORT_CACHE_LOCK:
+            _MODULE_IMPORT_CACHE[module_name] = (monotonic(), err)
+    return err
+
+
+def clear_import_probe_caches() -> None:
+    """Clear both subprocess and in-process import probe caches (for tests)."""
+    invalidate_import_probe_cache(None)
+    with _MODULE_IMPORT_CACHE_LOCK:
+        _MODULE_IMPORT_CACHE.clear()
+
+
+def resolve_configured_python(
+    env_vars: str | Sequence[str],
+    *,
+    label: str,
+) -> str | None:
+    """Return an explicitly configured Python executable from *env_vars*, if set.
+
+    Raises:
+        RuntimeBootstrapError: If the variable is set to a non-executable path.
+    """
+    names = (env_vars,) if isinstance(env_vars, str) else tuple(env_vars)
+    configured = next((os.environ.get(name) for name in names if os.environ.get(name)), None)
+    if not configured:
+        return None
+    resolved = str(Path(configured).expanduser())
+    if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+        return resolved
+    raise RuntimeBootstrapError(f"Configured {label} Python is not executable: {configured}")
+
+
+def run_runtime_setup_command(
+    command: Sequence[str],
+    *,
+    label: str,
+    env: dict[str, str] | None = None,
+    timeout: int = RUNTIME_SETUP_TIMEOUT_SECS,
+) -> None:
+    """Run a uv command used to create or update a managed Python runtime."""
+    completed = subprocess.run(
+        list(command),
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_runtime_setup_env() if env is None else env,
+        timeout=timeout,
+        **_subprocess_startup_kwargs(),
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise RuntimeBootstrapError(
+            f"{label} runtime setup failed while running {' '.join(command)}. {detail}"
+        )
+
+
+def ensure_managed_venv(
+    env_dir: Path,
+    *,
+    python_version: str,
+    packages: Sequence[str],
+    check_import: Callable[[str], None],
+    lock: threading.Lock,
+    label: str,
+    uv_executable_fn: Callable[[], str] | None = None,
+    run_setup_fn: Callable[[list[str]], None] | None = None,
+) -> str:
+    """Create or repair a uv-managed virtual environment and return its Python path."""
+    python = _venv_python(env_dir)
+    runner = run_setup_fn or (lambda cmd: run_runtime_setup_command(cmd, label=label))
+    resolve_uv = uv_executable_fn or _uv_executable
+    with lock:
+        if python.exists():
+            try:
+                check_import(str(python))
+                return str(python)
+            except RuntimeBootstrapError:
+                pass
+
+        uv = resolve_uv()
+        env_dir.parent.mkdir(parents=True, exist_ok=True)
+        if not python.exists():
+            runner([uv, "venv", "--python", python_version, str(env_dir)])
+        runner([uv, "pip", "install", "--python", str(python), *packages])
+        invalidate_import_probe_cache(str(python))
+        check_import(str(python))
+        return str(python)
+
+
+def ensure_runtime_packages(
+    python: str,
+    *,
+    packages: Sequence[str],
+    check_import: Callable[[str], bool],
+    lock: threading.Lock,
+    label: str,
+    timeout: int = RUNTIME_SETUP_TIMEOUT_SECS,
+    uv_executable_fn: Callable[[], str] | None = None,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Ensure optional *packages* are installed into an existing managed runtime *python*."""
+    if check_import(python):
+        return python
+    resolve_uv = uv_executable_fn or _uv_executable
+    exec_fn = run_subprocess or subprocess.run
+    with lock:
+        if check_import(python):
+            return python
+        completed = exec_fn(
+            [resolve_uv(), "pip", "install", "--python", python, *packages],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            timeout=timeout,
+            **_subprocess_startup_kwargs(),
+        )
+        invalidate_import_probe_cache(python)
+        if completed.returncode != 0 or not check_import(python):
+            detail = (completed.stderr or completed.stdout or "").strip()[-500:]
+            raise RuntimeBootstrapError(f"Could not install {label} support: {detail}")
+    return python
+
+
+def can_bootstrap_uv(
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    is_valid_managed_fn: Callable[[Path], bool] = _is_valid_managed_uv,
+    archive_fn: Callable[[], str] = _uv_release_archive,
+) -> bool:
+    """Return whether uv is available locally or can be auto-bootstrapped on this platform."""
+    configured = os.environ.get("GEOLIBRE_UV")
+    if configured:
+        resolved = str(Path(configured).expanduser())
+        if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            return True
+        raise RuntimeBootstrapError(f"Configured uv executable is not valid: {configured}")
+    if which_fn("uv") or is_valid_managed_fn(_managed_uv_executable()):
+        return True
+    try:
+        archive_fn()
+        return True
+    except RuntimeBootstrapError:
+        return False

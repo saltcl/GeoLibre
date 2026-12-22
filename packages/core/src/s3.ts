@@ -384,6 +384,15 @@ export interface S3UrlSigner {
    */
   fetchText?(url: string, signal?: AbortSignal): Promise<{ status: number; body: string }>;
   /**
+   * Executes a signed service- or bucket-level XML request (`ListBuckets`,
+   * `ListObjectsV2`) natively without returning raw credentials to JavaScript.
+   * Returns `null` when no configured connection covers the request.
+   */
+  signedXmlRequest?(
+    request: S3PresignRequest,
+    signal?: AbortSignal,
+  ): Promise<{ status: number; body: string } | null>;
+  /**
    * Drops the cached credentials and signed URLs of the connection that
    * serves `target`, so the next `presign` resolves them afresh. Called when S3
    * refuses a request as expired.
@@ -645,6 +654,10 @@ export async function explainS3ReadError(
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     const href = await resolveReadableUrl(url);
+    // Native Tauri `geolibre-s3` URLs stream through Rust without browser CORS.
+    if (/^(?:geolibre-s3:\/\/|https?:\/\/geolibre-s3\.localhost\/)/i.test(href)) {
+      return error;
+    }
     const probe = { signal: controller.signal, cache: "no-store" as const };
     // A normal (CORS) read first: if that works now, the failure was transient
     // and CORS is not the cause. The body is never needed, so each request is

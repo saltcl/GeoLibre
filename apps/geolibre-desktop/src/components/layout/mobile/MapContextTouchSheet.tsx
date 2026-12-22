@@ -5,6 +5,7 @@ import {
   Crosshair,
   Earth,
   Eye,
+  Globe2,
   MapIcon,
   MapPin,
   Navigation2,
@@ -18,6 +19,7 @@ import { useEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { registerMobileBackHandler } from "../../../lib/mobile-back-stack";
+import { useTerrainVisibility } from "../../../lib/terrain-visibility-settings";
 import { QUICK_TRAVEL_CONTOURS_LABEL, type QuickBufferPreset } from "../../../lib/quick-analysis";
 import type { TouchMenuItem } from "../../../lib/touch-menu-nav";
 import { TouchMenuSheet } from "./TouchMenuSheet";
@@ -35,12 +37,15 @@ export interface MapContextTouchSheetProps {
   formatViewshedRadius: (meters: number) => string;
   onCopyCoords: () => void;
   onExplorePlace: () => void;
+  onExplainThisArea?: () => void;
   onCopyGeoJson: () => void;
   onCenterHere: () => void;
   onZoomInHere: () => void;
   onDirections: (role: "origin" | "destination") => void;
   onBufferHere: (preset: QuickBufferPreset) => void;
+  onBufferCustomHere?: () => void;
   onTravelTimeHere: (mode: "auto" | "pedestrian") => void;
+  onTravelTimeCustomHere?: () => void;
   onViewshedHere: (radiusMeters: number) => void;
   onLineOfSightHere: () => void;
   onOpenBufferProcessing: () => void;
@@ -65,12 +70,15 @@ export function MapContextTouchSheet({
   formatViewshedRadius,
   onCopyCoords,
   onExplorePlace,
+  onExplainThisArea,
   onCopyGeoJson,
   onCenterHere,
   onZoomInHere,
   onDirections,
   onBufferHere,
+  onBufferCustomHere,
   onTravelTimeHere,
+  onTravelTimeCustomHere,
   onViewshedHere,
   onLineOfSightHere,
   onOpenBufferProcessing,
@@ -78,6 +86,12 @@ export function MapContextTouchSheet({
   onViewInGoogleEarth,
 }: MapContextTouchSheetProps) {
   const { t } = useTranslation();
+  // The same Earth-model switch as the desktop menu's checkbox and the Line of
+  // Sight panel, so a long-press viewshed honours (and can change) it. Unlike
+  // the desktop checkbox, selecting it closes the sheet (every touch action
+  // does); the description shows the state when the sheet reopens.
+  const viewshedCurvature = useTerrainVisibility((s) => s.curvature);
+  const updateTerrainVisibility = useTerrainVisibility((s) => s.update);
 
   useEffect(() => {
     if (!open) return;
@@ -105,6 +119,17 @@ export function MapContextTouchSheet({
               label: t("mapContextMenu.whatsHere"),
               icon: <BookOpen className="h-4 w-4" />,
               onSelect: onExplorePlace,
+            },
+          ]
+        : []),
+      ...(onExplainThisArea
+        ? [
+            {
+              kind: "action" as const,
+              id: "explain-this-area",
+              label: t("mapContextMenu.explainThisArea"),
+              icon: <Sparkles className="h-4 w-4" />,
+              onSelect: onExplainThisArea,
             },
           ]
         : []),
@@ -157,6 +182,17 @@ export function MapContextTouchSheet({
         icon: <Circle className="h-4 w-4" />,
         onSelect: () => onBufferHere(preset),
       })),
+      ...(onBufferCustomHere
+        ? [
+            {
+              kind: "action" as const,
+              id: "buffer-custom",
+              label: t("quickAnalysis.bufferCustomHere"),
+              icon: <Circle className="h-4 w-4" />,
+              onSelect: onBufferCustomHere,
+            },
+          ]
+        : []),
       {
         kind: "action",
         id: "drive-time",
@@ -171,6 +207,17 @@ export function MapContextTouchSheet({
         icon: <Route className="h-4 w-4" />,
         onSelect: () => onTravelTimeHere("pedestrian"),
       },
+      ...(onTravelTimeCustomHere
+        ? [
+            {
+              kind: "action" as const,
+              id: "travel-time-custom",
+              label: t("quickAnalysis.travelTimeCustomHere"),
+              icon: <Route className="h-4 w-4" />,
+              onSelect: onTravelTimeCustomHere,
+            },
+          ]
+        : []),
       ...viewshedRadiiMeters.map((radiusMeters) => ({
         kind: "action" as const,
         id: `viewshed-${radiusMeters}`,
@@ -179,6 +226,19 @@ export function MapContextTouchSheet({
         icon: <Eye className="h-4 w-4" />,
         onSelect: () => onViewshedHere(radiusMeters),
       })),
+      {
+        kind: "action",
+        id: "viewshed-curvature",
+        label: t("quickAnalysis.viewshedCurvature"),
+        description: t(
+          viewshedCurvature
+            ? "quickAnalysis.viewshedCurvatureOn"
+            : "quickAnalysis.viewshedCurvatureOff",
+        ),
+        active: viewshedCurvature,
+        icon: <Globe2 className="h-4 w-4" />,
+        onSelect: () => updateTerrainVisibility({ curvature: !viewshedCurvature }),
+      },
       ...(lineOfSightAvailable
         ? [
             {
@@ -243,6 +303,7 @@ export function MapContextTouchSheet({
     onCopyCoords,
     hasExplorePlace,
     onExplorePlace,
+    onExplainThisArea,
     onCopyGeoJson,
     onCenterHere,
     onZoomInHere,
@@ -251,11 +312,15 @@ export function MapContextTouchSheet({
     bufferPresets,
     formatDistance,
     onBufferHere,
+    onBufferCustomHere,
     onTravelTimeHere,
+    onTravelTimeCustomHere,
     viewshedRadiiMeters,
     formatViewshedRadius,
     viewshedBusy,
     onViewshedHere,
+    viewshedCurvature,
+    updateTerrainVisibility,
     onLineOfSightHere,
     onOpenBufferProcessing,
     onViewInGoogleMaps,
