@@ -13,7 +13,8 @@ export function nodePlacement(properties: Record<string, unknown>) {
       : sourceModel === "junction_simple" ? "sphere" : undefined;
   const positionReference = String(
     properties.position_reference ??
-    (pointType === "hydrant" || pointType === "storm_inlet" ? "surface" : sourceModel ? "buried" : ""),
+    (pointType === "hydrant" || pointType === "storm_inlet" || modelKey === "hydrant"
+      ? "surface" : sourceModel || modelKey || properties.node_symbol ? "buried" : ""),
   );
   const depth = readNumber(properties.burial_depth_m ?? properties.depth_m) ?? 0;
   const defaultAnchor = modelKey === "manhole" || sourceModel === "manhole_simple"
@@ -23,6 +24,7 @@ export function nodePlacement(properties: Record<string, unknown>) {
     hasSymbol: !!modelKey || !!properties.node_symbol || !!simpleSymbol,
     symbol: String(properties.node_symbol ?? simpleSymbol ?? "sphere"),
     surface: positionReference === "surface",
+    buried: positionReference === "buried",
     depth,
     anchor: readNumber(properties.anchor_offset_m) ?? defaultAnchor,
   };

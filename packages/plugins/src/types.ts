@@ -1697,8 +1697,11 @@ export interface GeoLibreAppAPI {
     control: GeoLibreBuiltInMapControl,
     position: GeoLibreMapControlPosition,
   ) => boolean;
-  /** Enable or disable GeoLibre's built-in DEM terrain without changing control visibility. */
-  setTerrainEnabled?: (enabled: boolean) => boolean;
+  /**
+   * Enable or disable GeoLibre's built-in DEM terrain. Pass `persist: true`
+   * to also update the project's terrain setting and built-in picker.
+   */
+  setTerrainEnabled?: (enabled: boolean, options?: { persist?: boolean }) => boolean;
   /** Whether GeoLibre's built-in DEM terrain is currently active. */
   isTerrainEnabled?: () => boolean;
   /**

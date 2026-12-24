@@ -1024,8 +1024,16 @@ export function createAppAPI(
       control: Parameters<MapEngine["setBuiltInControlVisible"]>[0],
       visible: boolean,
     ) => mapControllerRef?.current?.setBuiltInControlVisible(control, visible) ?? false,
-    setTerrainEnabled: (enabled: boolean) =>
-      mapControllerRef?.current?.setTerrainEnabled(enabled) ?? false,
+    setTerrainEnabled: (enabled: boolean, options?: { persist?: boolean }) => {
+      if (!mapControllerRef?.current?.setTerrainEnabled(enabled)) return false;
+      if (options?.persist) {
+        const { preferences, setPreferences } = useAppStore.getState();
+        if (preferences.map.terrainEnabled !== enabled) {
+          setPreferences({ ...preferences, map: { ...preferences.map, terrainEnabled: enabled } });
+        }
+      }
+      return true;
+    },
     isTerrainEnabled: () => mapControllerRef?.current?.isTerrainEnabled() ?? false,
     getBuiltInMapControlPosition: (
       control: Parameters<MapEngine["getBuiltInControlPosition"]>[0],

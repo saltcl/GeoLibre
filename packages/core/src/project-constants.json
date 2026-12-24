@@ -206,6 +206,7 @@
     "maplibre-gl-components": ["legend", "colorbar"],
     "maplibre-gl-time-slider": null,
     "gods-eye-view": null,
+    "geolibre-pipeline3d": ["underground", "transparency", "selectedLayerId"],
     "geolibre-point-cloud-annotation": null,
     "maplibre-gl-geolens": ["serverUrl", "mapKey", "layerKeys"],
     "maplibre-gl-graticule": [

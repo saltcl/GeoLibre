@@ -18,7 +18,7 @@ await build({
   format: "esm",
   platform: "browser",
   target: "es2022",
-  loader: { ".glb": "binary" },
+  loader: { ".glb": "base64" },
 });
 await copyFile(resolve(root, "plugin.json"), resolve(output, "plugin.json"));
 console.log(output);

@@ -35,7 +35,7 @@ export function readDisplay(
   const hasEndpointCover = standard && fields.has("cover_depth_start_m") && fields.has("cover_depth_end_m");
   return {
     mode: options.mode === "volume" || (options.mode === undefined && (legacy || standard)) ? "volume" : "flat",
-    zMode: z === "ellipsoid" || z === "depth-positive" || z === "depth-negative" || z === "terrain-relative"
+    zMode: z === "unknown" || z === "ellipsoid" || z === "depth-positive" || z === "depth-negative" || z === "terrain-relative"
       ? z : legacy ? "ellipsoid" : standard ? "terrain-relative" : "unknown",
     zField: typeof options.zField === "string" ? options.zField
       : standard && fields.has("burial_depth_m") ? "burial_depth_m" : "",

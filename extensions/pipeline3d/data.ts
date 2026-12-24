@@ -50,11 +50,18 @@ export function positions(feature: NetworkFeature): number[][] {
   if (geometry.type === "Point") return [geometry.coordinates];
   return paths({ ...feature, geometry }).flat();
 }
+export function featureLabel(feature: NetworkFeature): string {
+  const properties = feature.properties;
+  const point = feature.geometry.type === "Point";
+  return String((point ? properties?.node_id ?? properties?.point_id : properties?.pipe_id) ??
+    properties?.name ?? feature.id ?? (point ? "管点" : "管线"));
+}
 
 function acceptsLegacyCrs(crs: unknown) {
   if (!isRecord(crs) || crs.type !== "name" || !isRecord(crs.properties)) return false;
   const name = crs.properties.name;
-  return typeof name === "string" && /^(EPSG:4326|OGC:CRS84|urn:ogc:def:crs:OGC::CRS84)$/i.test(name);
+  return typeof name === "string" &&
+    /^(EPSG:4326|OGC:CRS84|urn:ogc:def:crs:OGC:(?:\d+(?:\.\d+)*)?:CRS84)$/i.test(name.trim());
 }
 
 export function parseNetwork(contents: string): FeatureCollection<NetworkFeature["geometry"], Properties> {
@@ -66,11 +73,16 @@ export function parseNetwork(contents: string): FeatureCollection<NetworkFeature
   if (Object.hasOwn(value, "crs") && !acceptsLegacyCrs(value.crs)) {
     throw new Error("仅支持 WGS84 经度、纬度坐标。请转换文件的坐标系后再导入。");
   }
-  const features = value.features.map((item: unknown, index: number) => {
+  return networkCollection(value.features);
+}
+
+export function networkCollection(features: readonly unknown[]): FeatureCollection<NetworkFeature["geometry"], Properties> {
+  if (!features.length) throw new Error("图层没有可导入的管线或管点。");
+  const validated = features.map((item, index) => {
     if (!isNetworkFeature(item)) {
       throw new Error("第 " + (index + 1) + " 个要素须为具有有效 WGS84 坐标的 Point、LineString 或 MultiLineString。");
     }
-    return { ...item, id: `pipe-${index + 1}`, properties: item.properties ?? {} };
+    return { ...item, id: item.id ?? `pipe-${index + 1}`, properties: item.properties ?? {} };
   });
-  return { type: "FeatureCollection", features };
+  return { type: "FeatureCollection", features: validated };
 }
