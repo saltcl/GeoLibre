@@ -1,0 +1,48 @@
+diff --git a/node_modules/@cesium/engine/Source/Scene/QuadtreePrimitive.js b/node_modules/@cesium/engine/Source/Scene/QuadtreePrimitive.js
+--- a/node_modules/@cesium/engine/Source/Scene/QuadtreePrimitive.js
++++ b/node_modules/@cesium/engine/Source/Scene/QuadtreePrimitive.js
+@@ -731,15 +731,15 @@ function visitTile(
+     debug.maxDepthVisited = tile.level;
+   }
+ 
++  // A camera inside a tile's bounding region can have zero distance and
++  // request more detail than the traversal state supports. Render the last
++  // supported level as a leaf before accessing its children.
++  const atTraversalLimit = tile.level + 1 >= traversalQuadsByLevel.length;
+   const meetsSse =
++    atTraversalLimit ||
+     screenSpaceError(primitive, frameState, tile) <
+     primitive.maximumScreenSpaceError;
+ 
+-  const southwestChild = tile.southwestChild;
+-  const southeastChild = tile.southeastChild;
+-  const northwestChild = tile.northwestChild;
+-  const northeastChild = tile.northeastChild;
+-
+   const lastFrame = primitive._lastSelectionFrameNumber;
+   const lastFrameSelectionResult =
+     tile._lastSelectionResultFrame === lastFrame
+@@ -778,7 +778,10 @@ function visitTile(
+     const threeCompletelyLoaded = tile.state === QuadtreeTileLoadState.DONE;
+ 
+     let renderable =
+-      oneRenderedLastFrame || twoCulledOrNotVisited || threeCompletelyLoaded;
++      atTraversalLimit ||
++      oneRenderedLastFrame ||
++      twoCulledOrNotVisited ||
++      threeCompletelyLoaded;
+ 
+     if (!renderable) {
+       // Check the more expensive condition 4 above. This requires details of the thing
+@@ -829,6 +832,11 @@ function visitTile(
+   }
+ 
+   if (tileProvider.canRefine(tile)) {
++    const southwestChild = tile.southwestChild;
++    const southeastChild = tile.southeastChild;
++    const northwestChild = tile.northwestChild;
++    const northeastChild = tile.northeastChild;
++
+     const allAreUpsampled =
+       southwestChild.upsampledFromParent &&
+       southeastChild.upsampledFromParent &&
